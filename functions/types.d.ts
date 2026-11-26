@@ -16,6 +16,7 @@
 
 interface Env {
 	DB: D1Database;
+	CMS_DB: D1Database;
 
 	GOOGLE_CLIENT_ID: string;
 	GOOGLE_CLIENT_SECRET: string;
@@ -31,16 +32,17 @@ interface Env {
  * 02. Cloudflare D1
  * ========================================================= */
 
+
 interface D1Database {
-	prepare(
-		query: string,
-	): D1PreparedStatement;
+        prepare(
+                query: string,
+        ): D1PreparedStatement;
 
-	batch<T = unknown>(
-		statements: D1PreparedStatement[],
-	): Promise<T[]>;
+        batch<T = unknown>(
+                statements: D1PreparedStatement[],
+        ): Promise<D1Result<T>[]>;
 
-	dump(): Promise<ArrayBuffer>;
+        dump(): Promise<ArrayBuffer>;
 }
 
 

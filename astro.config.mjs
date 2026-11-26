@@ -3,6 +3,7 @@ import { defineConfig } from 'astro/config';
 
 import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
+import react from '@astrojs/react';
 
 import remarkGuideAdmonition from './src/plugins/remark-guide-admonition.mjs';
 
@@ -30,6 +31,7 @@ export default defineConfig({
 	// ========================================
 
 	integrations: [
+		react(),
 			 sitemap({
        	 filter: (page) => {
             	const pathname = new URL(page).pathname;

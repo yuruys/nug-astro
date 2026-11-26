@@ -1,0 +1,1353 @@
+import { BlockNoteSchema, defaultBlockSpecs } from "@blocknote/core";
+import type { PartialBlock } from "@blocknote/core";
+import { ja } from "@blocknote/core/locales";
+import { BlockNoteView } from "@blocknote/mantine";
+import { useCreateBlockNote } from "@blocknote/react";
+import { useEffect, useRef, useState } from "react";
+
+import "@mantine/core/styles.css";
+import "@blocknote/mantine/style.css";
+import "../../styles/cms-admin.css";
+
+const cmsSchema = BlockNoteSchema.create();
+type CmsBlock = PartialBlock;
+type ArticleType = "guide" | "news" | "wiki";
+type ArticleStatus = "draft" | "published" | "trash";
+type ViewMode = "dashboard" | "list" | "new" | "edit";
+type SaveState = "new" | "loading" | "saved" | "dirty" | "saving" | "failed" | "conflict" | "locked";
+type CmsRole = "user" | "editor" | "admin";
+
+interface CmsCategoryOption {
+	id: string;
+	type: ArticleType;
+	slug: string;
+	name: string;
+	description: string;
+	color: string;
+	parentId: string | null;
+	sortOrder: number;
+	deletedAt?: string;
+}
+
+interface CmsTagOption {
+	id: string;
+	slug: string;
+	name: string;
+	description: string;
+	deletedAt?: string;
+}
+
+interface CmsTaxonomyOptions {
+	categories: CmsCategoryOption[];
+	tags: CmsTagOption[];
+}
+
+interface Article {
+	id: string;
+	type: ArticleType;
+	slug: string;
+	status: ArticleStatus;
+	author_id: string;
+	created_at: string;
+	updated_at?: string;
+	published_at: string | null;
+	title?: string;
+	description?: string;
+}
+
+interface Draft {
+	content_json: CmsBlock[];
+	version: number;
+	title: string;
+	description: string;
+	category_id: string | null;
+	tags: string[];
+	thumbnail_url: string | null;
+	seo_title: string | null;
+	seo_description: string | null;
+}
+
+interface ArticleDetail {
+	article: Article;
+	draft: Draft;
+}
+
+interface FormValues {
+	type: ArticleType;
+	slug: string;
+	title: string;
+	description: string;
+	categoryId: string;
+	tags: string[];
+	thumbnailUrl: string;
+	seoTitle: string;
+	seoDescription: string;
+}
+
+interface ApiArticleList {
+	articles: Article[];
+	pagination: {
+		page: number;
+		page_size: number;
+		total: number;
+		total_pages: number;
+	};
+}
+
+interface CmsAdminProps {
+	mode: ViewMode;
+	articleId?: string;
+	initialType?: ArticleType;
+}
+
+const articleTypes: { value: ArticleType; label: string; short: string; description: string }[] = [
+	{ value: "guide", label: "Guide", short: "攻略", description: "ゲーム攻略・ガイド記事" },
+	{ value: "news", label: "News", short: "ニュース", description: "お知らせ・ニュース記事" },
+	{ value: "wiki", label: "Wiki", short: "Wiki", description: "Wiki記事の下書き" },
+];
+
+const emptyDocument: CmsBlock[] = [{ type: "paragraph" }];
+const supportedBlockTypes = new Set(Object.keys(defaultBlockSpecs));
+const freshForm = (type: ArticleType): FormValues => ({
+	type,
+	slug: "",
+	title: "",
+	description: "",
+	categoryId: "",
+	tags: [],
+	thumbnailUrl: "",
+	seoTitle: "",
+	seoDescription: "",
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+class ApiError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
+async function requestApi<T>(url: string, init?: RequestInit): Promise<T> {
+	const response = await fetch(url, {
+		...init,
+		credentials: "same-origin",
+		headers: {
+			...(init?.body ? { "Content-Type": "application/json" } : {}),
+			...init?.headers,
+		},
+	});
+
+	let payload: unknown;
+	try {
+		payload = await response.json();
+	} catch {
+		throw new ApiError(response.status, "サーバーから正しいJSON応答を受け取れませんでした。");
+	}
+
+	if (!isRecord(payload)) {
+		throw new ApiError(response.status, "サーバー応答の形式が不正です。");
+	}
+
+	if (!response.ok || payload.success !== true) {
+		const error = isRecord(payload.error) ? payload.error : null;
+		const message = error && typeof error.message === "string"
+			? error.message
+			: response.statusText || "リクエストに失敗しました。";
+		throw new ApiError(response.status, message);
+	}
+
+	if (!isRecord(payload.data)) {
+		throw new ApiError(response.status, "サーバー応答にデータがありません。");
+	}
+
+	return payload.data as T;
+}
+
+function getErrorMessage(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.status === 401) return `認証エラー：${error.message}`;
+		if (error.status === 403) return `権限がありません：${error.message}`;
+		if (error.status === 404) return `記事が見つかりません：${error.message}`;
+		if (error.status === 400) return `入力内容を確認してください：${error.message}`;
+		if (error.status >= 500) return `サーバーエラー：${error.message}`;
+		return error.message;
+	}
+	if (error instanceof TypeError) {
+		return "ネットワークに接続できませんでした。通信状態を確認してください。";
+	}
+	return error instanceof Error ? error.message : "予期しないエラーが発生しました。";
+}
+
+function getInitialDocument(value: unknown): CmsBlock[] {
+	if (!Array.isArray(value)) {
+		throw new Error("記事本文のBlockNote JSONが配列ではありません。");
+	}
+	if (value.length === 0) return emptyDocument;
+	for (const block of value) {
+		if (!isRecord(block) || typeof block.type !== "string" || !supportedBlockTypes.has(block.type)) {
+			throw new Error("記事本文に未対応または不正なBlockNoteブロックがあります。");
+		}
+	}
+	return value as CmsBlock[];
+}
+
+function snapshot(form: FormValues, content: CmsBlock[]): string {
+	return JSON.stringify({
+		type: form.type,
+		slug: form.slug,
+		title: form.title,
+		description: form.description,
+		categoryId: form.categoryId,
+		tags: form.tags,
+		thumbnailUrl: form.thumbnailUrl,
+		seoTitle: form.seoTitle,
+		seoDescription: form.seoDescription,
+		content,
+	});
+}
+
+function formatUpdatedAt(value?: string): string {
+	if (!value) return "更新日時なし";
+	const normalized = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
+		? value
+		: `${value.replace(" ", "T")}Z`;
+	const date = new Date(normalized);
+	if (Number.isNaN(date.getTime())) return value;
+	return new Intl.DateTimeFormat("ja-JP", {
+		year: "numeric",
+		month: "short",
+		day: "numeric",
+		hour: "2-digit",
+		minute: "2-digit",
+	}).format(date);
+}
+
+function formatListDate(value: string | null): string {
+	if (!value) return "—";
+	return formatUpdatedAt(value);
+}
+
+async function fetchCmsRole(signal: AbortSignal): Promise<CmsRole | null> {
+	const response = await fetch("/me", { credentials: "same-origin", signal });
+	if (!response.ok) {
+		throw new Error("ログイン状態を確認できませんでした。ページを再読み込みしてください。");
+	}
+
+	const payload: unknown = await response.json();
+	if (!isRecord(payload) || typeof payload.loggedIn !== "boolean") {
+		throw new Error("ログイン状態の応答形式が不正です。");
+	}
+	if (!payload.loggedIn) return null;
+	if (!isRecord(payload.user) ||
+		(payload.user.role !== "admin" && payload.user.role !== "editor" && payload.user.role !== "user")) {
+		throw new Error("ユーザー権限を確認できませんでした。");
+	}
+	return payload.user.role;
+}
+
+function BlockNoteSurface({
+	initialContent,
+	onChange,
+	onReady,
+}: {
+	initialContent: CmsBlock[];
+	onChange: (content: CmsBlock[]) => void;
+	onReady: (content: CmsBlock[]) => void;
+}) {
+	const editor = useCreateBlockNote({
+		schema: cmsSchema,
+		dictionary: ja,
+		initialContent,
+	});
+	const onReadyRef = useRef(onReady);
+	const onChangeRef = useRef(onChange);
+	onReadyRef.current = onReady;
+	onChangeRef.current = onChange;
+
+	useEffect(() => {
+		onReadyRef.current(editor.document);
+	}, [editor]);
+
+	return (
+		<div className="cms-editor-surface">
+			<BlockNoteView
+				editor={editor}
+				theme="light"
+				onChange={() => onChangeRef.current(editor.document)}
+			/>
+		</div>
+	);
+}
+
+function StatusIndicator({ state }: { state: SaveState }) {
+	const labels: Record<SaveState, string> = {
+		new: "未作成",
+		loading: "読み込み中",
+		saved: "保存済み",
+		dirty: "未保存の変更",
+		saving: "保存中",
+		failed: "保存失敗",
+		conflict: "保存競合",
+		locked: "編集ロック中",
+	};
+	return (
+		<span className={`cms-status cms-status-${state}`} role="status" aria-live="polite">
+			<span className="cms-status-dot" aria-hidden="true" />
+			{labels[state]}
+		</span>
+	);
+}
+
+export default function CmsAdmin({ mode: requestedMode, articleId, initialType = "guide" }: CmsAdminProps) {
+	const routeArticleId = articleId ||
+		(typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("id") ?? "" : "");
+	const queryType = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("type") : null;
+	const mode = requestedMode === "dashboard" &&
+		(queryType === "guide" || queryType === "news" || queryType === "wiki")
+		? "list"
+		: requestedMode;
+	const routeType = queryType === "news" || queryType === "wiki" ? queryType : initialType;
+	const [typeFilter, setTypeFilter] = useState<ArticleType>(routeType);
+	const [articles, setArticles] = useState<Article[]>([]);
+	const [listLoading, setListLoading] = useState(mode === "list");
+	const [listError, setListError] = useState("");
+	const [role, setRole] = useState<CmsRole | null>(null);
+	const [roleLoading, setRoleLoading] = useState(true);
+	const [roleError, setRoleError] = useState("");
+	const [taxonomy, setTaxonomy] = useState<CmsTaxonomyOptions>({ categories: [], tags: [] });
+	const [taxonomyLoading, setTaxonomyLoading] = useState(true);
+	const [taxonomyError, setTaxonomyError] = useState("");
+	const [tagSearch, setTagSearch] = useState("");
+	const [searchInput, setSearchInput] = useState("");
+	const [searchQuery, setSearchQuery] = useState("");
+	const [statusFilter, setStatusFilter] = useState<ArticleStatus | "">("");
+	const [sort, setSort] = useState("updated_at:desc");
+	const [listPage, setListPage] = useState(1);
+	const [pagination, setPagination] = useState<ApiArticleList["pagination"]>({
+		page: 1,
+		page_size: 20,
+		total: 0,
+		total_pages: 0,
+	});
+	const [reloadCount, setReloadCount] = useState(0);
+
+	const [activeArticleId, setActiveArticleId] = useState(routeArticleId);
+	const [article, setArticle] = useState<Article | null>(null);
+	const [form, setForm] = useState<FormValues>(() => freshForm(routeType));
+	const [content, setContent] = useState<CmsBlock[]>(emptyDocument);
+	const [version, setVersion] = useState(0);
+	const [loaded, setLoaded] = useState(mode === "new");
+	const [editorReady, setEditorReady] = useState(false);
+	const [editorKey, setEditorKey] = useState(0);
+	const [loadingError, setLoadingError] = useState("");
+	const [saveError, setSaveError] = useState("");
+	const [saveState, setSaveState] = useState<SaveState>(
+		mode === "edit" ? "loading" : mode === "new" ? "new" : "saved",
+	);
+	const [dirty, setDirty] = useState(false);
+	const [saving, setSaving] = useState(false);
+	const [settingsOpen, setSettingsOpen] = useState(true);
+	const [sidebarOpen, setSidebarOpen] = useState(false);
+
+	const formRef = useRef(form);
+	const contentRef = useRef(content);
+	const baselineRef = useRef("");
+	const saveStateRef = useRef(saveState);
+	const savingRef = useRef(false);
+	const readyRef = useRef(false);
+	const activeIdRef = useRef(activeArticleId);
+	const createMode = mode === "new" && !activeArticleId;
+	const availableTypes = role === "admin" ? articleTypes : role === "editor" ? articleTypes.filter((item) => item.value === "wiki") : [];
+	const isSearching = searchInput.trim() !== searchQuery;
+
+	const changeSaveState = (next: SaveState) => {
+		saveStateRef.current = next;
+		setSaveState(next);
+	};
+
+	const refreshDirtyState = () => {
+		const hasChanges = baselineRef.current !== "" &&
+			snapshot(formRef.current, contentRef.current) !== baselineRef.current;
+		setDirty(hasChanges);
+		if (saveStateRef.current !== "conflict" && saveStateRef.current !== "locked" &&
+			saveStateRef.current !== "saving" && saveStateRef.current !== "loading" &&
+			!(saveStateRef.current === "new" && !hasChanges)) {
+			changeSaveState(hasChanges ? "dirty" : "saved");
+		}
+		return hasChanges;
+	};
+
+	const fetchArticle = async (id: string): Promise<ArticleDetail> => {
+		const data = await requestApi<ArticleDetail>(`/api/cms/articles/${encodeURIComponent(id)}`);
+		if (!isRecord(data.article) || !isRecord(data.draft) || !Array.isArray(data.draft.content_json)) {
+			throw new Error("記事詳細の応答形式が不正です。");
+		}
+		const loadedDocument = getInitialDocument(data.draft.content_json);
+		return {
+			article: data.article as Article,
+			draft: { ...data.draft, content_json: loadedDocument } as Draft,
+		};
+	};
+
+	const loadTaxonomy = async (signal: AbortSignal) => {
+		setTaxonomyLoading(true);
+		setTaxonomyError("");
+		try {
+			const result = await requestApi<CmsTaxonomyOptions>("/api/cms/taxonomy", { signal });
+			if (!Array.isArray(result.categories) || !Array.isArray(result.tags)) {
+				throw new Error("カテゴリー・タグ一覧の応答形式が不正です。");
+			}
+			setTaxonomy(result);
+		} catch (error) {
+			if (signal.aborted) return;
+			setTaxonomyError(getErrorMessage(error));
+		} finally {
+			if (!signal.aborted) setTaxonomyLoading(false);
+		}
+	};
+
+	useEffect(() => {
+		const controller = new AbortController();
+		fetchCmsRole(controller.signal).then((currentRole) => {
+			setRole(currentRole);
+			if (currentRole === "editor") {
+				setTypeFilter("wiki");
+				if (mode === "new") {
+					const wikiForm = freshForm("wiki");
+					formRef.current = wikiForm;
+					setForm(wikiForm);
+				}
+			}
+		}).catch((error: unknown) => {
+			if (controller.signal.aborted) return;
+			setRoleError(getErrorMessage(error));
+		}).finally(() => {
+			if (!controller.signal.aborted) setRoleLoading(false);
+		});
+		return () => controller.abort();
+	}, [mode]);
+
+	useEffect(() => {
+		if ((mode !== "new" && mode !== "edit") || roleLoading || (role !== "admin" && role !== "editor")) return;
+		const controller = new AbortController();
+		void loadTaxonomy(controller.signal);
+		return () => controller.abort();
+	}, [mode, role, roleLoading]);
+
+	useEffect(() => {
+		if (mode === "dashboard") {
+			document.title = "CMSホーム | yuruport CMS";
+		} else if (mode === "list") {
+			const listType = role === "editor" ? "wiki" : typeFilter;
+			const typeLabel = articleTypes.find((item) => item.value === listType)?.label ?? "記事";
+			document.title = `${typeLabel}記事一覧 | yuruport CMS`;
+		}
+	}, [mode, role, typeFilter]);
+
+	useEffect(() => {
+		const timeout = window.setTimeout(() => {
+			setSearchQuery(searchInput.trim());
+			setListPage(1);
+		}, 300);
+		return () => window.clearTimeout(timeout);
+	}, [searchInput]);
+
+	useEffect(() => {
+		if (mode !== "list" || roleLoading || (role !== "admin" && role !== "editor")) return;
+		const controller = new AbortController();
+		setListLoading(true);
+		setListError("");
+		const [sortField, sortOrder] = sort.split(":");
+		const params = new URLSearchParams({
+			type: role === "editor" ? "wiki" : typeFilter,
+			page: String(listPage),
+			page_size: "20",
+			sort: sortField,
+			order: sortOrder,
+		});
+		if (statusFilter) params.set("status", statusFilter);
+		if (searchQuery) params.set("q", searchQuery);
+		requestApi<ApiArticleList>(`/api/cms/articles?${params.toString()}`, { signal: controller.signal }).then((data) => {
+			setArticles(data.articles);
+			setPagination(data.pagination);
+			setListLoading(false);
+		}).catch((error: unknown) => {
+			if (controller.signal.aborted) return;
+			setListError(getErrorMessage(error));
+			setListLoading(false);
+		});
+		return () => controller.abort();
+	}, [mode, role, roleLoading, typeFilter, statusFilter, searchQuery, sort, listPage, reloadCount]);
+
+	useEffect(() => {
+		if (mode !== "edit" || !routeArticleId || roleLoading || role === "user" || roleError) return;
+		let cancelled = false;
+		setLoaded(false);
+		setEditorReady(false);
+		readyRef.current = false;
+		setLoadingError("");
+		changeSaveState("loading");
+		fetchArticle(routeArticleId).then((data) => {
+			if (cancelled) return;
+			const loadedForm: FormValues = {
+				type: data.article.type,
+				slug: data.article.slug,
+				title: data.draft.title,
+				description: data.draft.description,
+				categoryId: data.draft.category_id ?? "",
+				tags: data.draft.tags,
+				thumbnailUrl: data.draft.thumbnail_url ?? "",
+				seoTitle: data.draft.seo_title ?? "",
+				seoDescription: data.draft.seo_description ?? "",
+			};
+			setArticle(data.article);
+			setTypeFilter(data.article.type);
+			formRef.current = loadedForm;
+			contentRef.current = data.draft.content_json;
+			setForm(loadedForm);
+			setContent(data.draft.content_json);
+			setVersion(data.draft.version);
+			setLoaded(true);
+			setDirty(false);
+			setSaveError("");
+			changeSaveState("saved");
+		}).catch((error: unknown) => {
+			if (cancelled) return;
+			setLoadingError(getErrorMessage(error));
+			setLoaded(false);
+			changeSaveState("failed");
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [mode, routeArticleId, roleLoading, role, roleError]);
+
+	useEffect(() => {
+		if (!dirty) return;
+		const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+			event.preventDefault();
+		};
+		window.addEventListener("beforeunload", warnBeforeLeaving);
+		return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+	}, [dirty]);
+
+	const updateForm = (key: Exclude<keyof FormValues, "tags">, value: string) => {
+		const next = { ...formRef.current, [key]: value };
+		if (key === "type" && value !== formRef.current.type) next.categoryId = "";
+		formRef.current = next;
+		setForm(next);
+		if (key === "type") setTypeFilter(value as ArticleType);
+		if (readyRef.current) refreshDirtyState();
+	};
+
+	const updateTags = (tags: string[]) => {
+		const next = { ...formRef.current, tags };
+		formRef.current = next;
+		setForm(next);
+		if (readyRef.current) refreshDirtyState();
+	};
+
+	const handleEditorChange = (nextContent: CmsBlock[]) => {
+		contentRef.current = nextContent;
+		setContent(nextContent);
+		if (readyRef.current) refreshDirtyState();
+	};
+
+	const handleEditorReady = (document: CmsBlock[]) => {
+		contentRef.current = document;
+		setContent(document);
+		baselineRef.current = snapshot(formRef.current, document);
+		readyRef.current = true;
+		setEditorReady(true);
+		setDirty(false);
+		if (saveStateRef.current === "loading") changeSaveState("saved");
+	};
+
+	const saveArticle = async () => {
+		if (savingRef.current || !editorReady || saveStateRef.current === "conflict") return;
+		const currentForm = formRef.current;
+		const currentContent = contentRef.current;
+		if (!activeIdRef.current && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(currentForm.slug)) {
+			setSaveError("スラッグは半角英小文字・数字・ハイフンで入力してください。");
+			changeSaveState("failed");
+			return;
+		}
+		if (currentForm.slug.length > 120) {
+			setSaveError("スラッグは120文字以内で入力してください。");
+			changeSaveState("failed");
+			return;
+		}
+
+		const tags = currentForm.tags;
+		if (tags.length > 10) {
+			setSaveError("タグは1記事につき10個まで選択できます。");
+			changeSaveState("failed");
+			return;
+		}
+		if (tags.some((tag) => tag.length > 100)) {
+			setSaveError("タグIDまたは既存タグ値が不正です。");
+			changeSaveState("failed");
+			return;
+		}
+		const tagValue = tags;
+		const body = activeIdRef.current
+			? {
+				version,
+				content_json: currentContent,
+				title: currentForm.title,
+				description: currentForm.description,
+				category_id: currentForm.categoryId || null,
+				tags: tagValue,
+				thumbnail_url: currentForm.thumbnailUrl.trim() || null,
+				seo_title: currentForm.seoTitle.trim() || null,
+				seo_description: currentForm.seoDescription.trim() || null,
+			}
+			: {
+				type: currentForm.type,
+				slug: currentForm.slug.trim(),
+				content_json: currentContent,
+				title: currentForm.title,
+				description: currentForm.description,
+				category_id: currentForm.categoryId || null,
+				tags: tagValue,
+				thumbnail_url: currentForm.thumbnailUrl.trim() || null,
+				seo_title: currentForm.seoTitle.trim() || null,
+				seo_description: currentForm.seoDescription.trim() || null,
+			};
+		const requestSnapshot = snapshot({
+			...currentForm,
+			slug: currentForm.slug.trim(),
+			tags,
+			thumbnailUrl: currentForm.thumbnailUrl.trim(),
+			seoTitle: currentForm.seoTitle.trim(),
+			seoDescription: currentForm.seoDescription.trim(),
+		}, currentContent);
+
+		savingRef.current = true;
+		setSaving(true);
+		setSaveError("");
+		changeSaveState("saving");
+		try {
+			if (activeIdRef.current) {
+				const result = await requestApi<{ version: number }>(
+					`/api/cms/articles/${encodeURIComponent(activeIdRef.current)}`,
+					{ method: "PUT", body: JSON.stringify(body) },
+				);
+				if (!Number.isSafeInteger(result.version)) {
+					throw new Error("保存応答のversionが不正です。");
+				}
+				setVersion(result.version);
+				baselineRef.current = requestSnapshot;
+				changeSaveState(refreshDirtyState() ? "dirty" : "saved");
+				setSaveError("");
+			} else {
+				const result = await requestApi<{ article: Article; draft: { version: number } }>(
+					"/api/cms/articles",
+					{ method: "POST", body: JSON.stringify(body) },
+				);
+				if (!result.article?.id || !Number.isSafeInteger(result.draft?.version)) {
+					throw new Error("作成応答に記事IDまたはversionがありません。");
+				}
+				const createdId = result.article.id;
+				activeIdRef.current = createdId;
+				setActiveArticleId(createdId);
+				setArticle(result.article);
+				setVersion(result.draft.version);
+				formRef.current = { ...formRef.current, slug: currentForm.slug.trim() };
+				setForm(formRef.current);
+				baselineRef.current = requestSnapshot;
+				window.history.replaceState({}, "", `/admin/cms/edit/?id=${encodeURIComponent(createdId)}`);
+				changeSaveState(refreshDirtyState() ? "dirty" : "saved");
+				setSaveError("");
+			}
+		} catch (error) {
+			const message = getErrorMessage(error);
+			setSaveError(message);
+			if (error instanceof ApiError && error.status === 409 && activeIdRef.current) {
+				const rawMessage = error.message;
+				changeSaveState(rawMessage.includes("編集ロック") ? "locked" : "conflict");
+			} else {
+				changeSaveState("failed");
+			}
+		} finally {
+			savingRef.current = false;
+			setSaving(false);
+		}
+	};
+
+	const downloadCurrentDraft = () => {
+		const payload = {
+			article_id: activeIdRef.current || null,
+			version,
+			metadata: formRef.current,
+			content_json: contentRef.current,
+		};
+		const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], {
+			type: "application/json",
+		}));
+		const link = document.createElement("a");
+		link.href = url;
+		link.download = `yuruport-cms-draft-${formRef.current.slug || "unsaved"}.json`;
+		link.click();
+		window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+	};
+
+	const reloadLatest = async () => {
+		if (!activeIdRef.current || !window.confirm("現在の編集内容を置き換えて、サーバーの最新記事を読み込みます。先に編集内容をダウンロードしましたか？")) {
+			return;
+		}
+		try {
+			const latest = await fetchArticle(activeIdRef.current);
+			const latestForm: FormValues = {
+				type: latest.article.type,
+				slug: latest.article.slug,
+				title: latest.draft.title,
+				description: latest.draft.description,
+				categoryId: latest.draft.category_id ?? "",
+				tags: latest.draft.tags,
+				thumbnailUrl: latest.draft.thumbnail_url ?? "",
+				seoTitle: latest.draft.seo_title ?? "",
+				seoDescription: latest.draft.seo_description ?? "",
+			};
+			readyRef.current = false;
+			setEditorReady(false);
+			formRef.current = latestForm;
+			contentRef.current = latest.draft.content_json;
+			setForm(latestForm);
+			setContent(latest.draft.content_json);
+			setArticle(latest.article);
+			setVersion(latest.draft.version);
+			setEditorKey((key) => key + 1);
+			setSaveError("");
+			setDirty(false);
+			changeSaveState("loading");
+		} catch (error) {
+			setSaveError(`最新記事を読み込めませんでした。現在の入力は保持されています。${getErrorMessage(error)}`);
+		}
+	};
+
+	const currentType = article?.type ?? form.type;
+	const editorTypeInfo = articleTypes.find((item) => item.value === currentType) ?? articleTypes[0];
+	const currentCategories = taxonomy.categories
+		.filter((category) => category.type === currentType && !category.deletedAt)
+		.sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name, "ja"));
+	const rootCategories = currentCategories.filter((category) => category.parentId === null);
+	const categoryOptions = rootCategories.flatMap((parent) => [
+		{ id: parent.id, label: parent.name },
+		...currentCategories
+			.filter((category) => category.parentId === parent.id)
+			.map((category) => ({ id: category.id, label: `　└ ${category.name}` })),
+	]);
+	const selectedCategory = taxonomy.categories.find((category) => category.id === form.categoryId);
+	const selectedTagNames = form.tags.map((id) => ({
+		id,
+		name: taxonomy.tags.find((tag) => tag.id === id)?.name ?? id,
+		deleted: taxonomy.tags.find((tag) => tag.id === id)?.deletedAt !== undefined,
+		registered: taxonomy.tags.some((tag) => tag.id === id),
+	}));
+	const visibleTags = taxonomy.tags
+		.filter((tag) => !tag.deletedAt &&
+			(!tagSearch.trim() || `${tag.name} ${tag.slug}`.toLocaleLowerCase("ja-JP").includes(tagSearch.trim().toLocaleLowerCase("ja-JP"))))
+		.sort((left, right) => left.name.localeCompare(right.name, "ja"));
+	const canSave = editorReady && !saving && !taxonomyLoading && !taxonomyError &&
+		saveState !== "conflict" && saveState !== "loading";
+
+	if (mode === "dashboard") {
+		return (
+			<div className="cms-root">
+				<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
+					<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+						<span className="cms-brand-mark">y</span>
+						<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
+					</a>
+					<a className="cms-nav-link cms-dashboard-link is-active" href="/admin/cms/" aria-current="page">
+						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
+						<span>CMSホーム</span>
+					</a>
+					<p className="cms-nav-label">コンテンツ</p>
+					<nav className="cms-nav" aria-label="記事種別">
+						{availableTypes.map((item) => (
+							<a className="cms-nav-link" href={`/admin/cms/?type=${item.value}`} key={item.value}>
+								<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
+								<span>{item.label}</span>
+							</a>
+						))}
+					</nav>
+					{(role === "admin" || role === "editor") && (
+						<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
+						</a>
+					)}
+					<div className="cms-sidebar-footer">
+						<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
+						<a className="cms-account-link" href="/account/">
+							<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
+							<span aria-hidden="true">↗</span>
+						</a>
+					</div>
+				</aside>
+				<div className="cms-main">
+					<header className="cms-topbar">
+						<button className="cms-mobile-menu" type="button" aria-label="ナビゲーションを開閉" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>☰</button>
+						<div className="cms-breadcrumb"><span>CMS</span><span aria-hidden="true">/</span><strong>ホーム</strong></div>
+						<a className="cms-topbar-link" href="/admin/">管理ダッシュボード</a>
+					</header>
+					<main className="cms-list-page cms-dashboard-page">
+						{roleLoading ? (
+							<div className="cms-empty-state" role="status">CMSの利用権限を確認しています…</div>
+						) : roleError ? (
+							<div className="cms-alert cms-alert-error" role="alert">
+								<strong>ログイン状態を確認できませんでした</strong><span>{roleError}</span>
+								<button className="cms-secondary-button" type="button" onClick={() => window.location.reload()}>再読み込み</button>
+							</div>
+						) : !role || role === "user" ? (
+							<div className="cms-access-state">
+								<p className="cms-eyebrow">YURUPORT CONTENT STUDIO</p>
+								<h1>記事管理を利用できません</h1>
+								<p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p>
+								<a className="cms-secondary-button" href="/account/">アカウントを確認</a>
+							</div>
+						) : (
+							<>
+								<div className="cms-page-heading">
+									<div>
+										<p className="cms-eyebrow">YURUPORT CONTENT STUDIO</p>
+										<h1>記事を管理</h1>
+										<p>{role === "editor" ? "Wiki記事を検索し、編集画面へ移動できます。" : "Guide・News・Wikiの記事を検索し、編集画面へ移動できます。"}</p>
+									</div>
+								</div>
+								<div className="cms-dashboard-grid">
+									{availableTypes.map((item) => (
+										<section className="cms-dashboard-card" key={item.value}>
+											<div className="cms-dashboard-card-heading">
+												<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
+												<span className="cms-eyebrow">{item.label}</span>
+											</div>
+											<h2>{item.short}記事</h2>
+											<p>{item.description}</p>
+											<div className="cms-dashboard-card-actions">
+												<a className="cms-secondary-button" href={`/admin/cms/?type=${item.value}`}>記事一覧</a>
+												<a className="cms-primary-button" href={`/admin/cms/new/?type=${item.value}`}>新しい記事</a>
+											</div>
+										</section>
+									))}
+									<a className="cms-dashboard-card cms-taxonomy-dashboard-card" href="/admin/cms/taxonomy/">
+										<div className="cms-dashboard-card-heading"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span className="cms-eyebrow">TAXONOMY</span></div>
+										<h2>カテゴリー・タグ</h2>
+										<p>記事で再利用するカテゴリーとタグを管理します。</p>
+										<span className="cms-secondary-button">設定を開く</span>
+									</a>
+								</div>
+							</>
+						)}
+					</main>
+				</div>
+			</div>
+		);
+	}
+
+	if (mode === "list") {
+		const activeType = role === "editor" ? "wiki" : typeFilter;
+		const activeTypeInfo = articleTypes.find((item) => item.value === activeType) ?? articleTypes[0];
+		const hasAccess = role === "admin" || role === "editor";
+		const startIndex = pagination.total === 0 ? 0 : (pagination.page - 1) * pagination.page_size + 1;
+		const endIndex = Math.min(pagination.page * pagination.page_size, pagination.total);
+		const statusLabel = (status: ArticleStatus) => (
+			status === "draft" ? "下書き" : status === "published" ? "公開済み" : "ゴミ箱"
+		);
+		return (
+			<div className="cms-root">
+				<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
+					<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+						<span className="cms-brand-mark">y</span>
+						<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
+					</a>
+					<a className="cms-nav-link cms-dashboard-link" href="/admin/">
+						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
+						<span>管理ダッシュボード</span>
+					</a>
+					<a className="cms-nav-link" href="/admin/cms/">
+						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
+						<span>CMSホーム</span>
+					</a>
+					<p className="cms-nav-label">コンテンツ</p>
+					<nav className="cms-nav" aria-label="記事種別">
+						{availableTypes.map((item) => (
+							<a
+								key={item.value}
+								className={`cms-nav-link${activeType === item.value ? " is-active" : ""}`}
+								href={`/admin/cms/?type=${item.value}`}
+								aria-current={activeType === item.value ? "page" : undefined}
+							>
+								<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
+								<span>{item.label}</span>
+							</a>
+						))}
+					</nav>
+					{(role === "admin" || role === "editor") && (
+						<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
+						</a>
+					)}
+					<div className="cms-sidebar-footer">
+						<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
+						<a className="cms-account-link" href="/account/">
+							<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
+							<span aria-hidden="true">↗</span>
+						</a>
+					</div>
+				</aside>
+
+				<div className="cms-main">
+					<header className="cms-topbar">
+						<button
+							className="cms-mobile-menu"
+							type="button"
+							aria-label="ナビゲーションを開閉"
+							aria-expanded={sidebarOpen}
+							onClick={() => setSidebarOpen((open) => !open)}
+						>☰</button>
+						<div className="cms-breadcrumb"><a href="/admin/cms/">CMS</a><span aria-hidden="true">/</span><strong>{activeTypeInfo.label}記事</strong></div>
+						<a className="cms-topbar-link" href="/admin/">管理ダッシュボード</a>
+					</header>
+					<main className="cms-list-page">
+						{roleLoading ? (
+							<div className="cms-empty-state" role="status">CMSの利用権限を確認しています…</div>
+						) : roleError ? (
+							<div className="cms-alert cms-alert-error" role="alert">
+								<strong>ログイン状態を確認できませんでした</strong><span>{roleError}</span>
+								<button className="cms-secondary-button" type="button" onClick={() => window.location.reload()}>再読み込み</button>
+							</div>
+						) : !hasAccess ? (
+							<div className="cms-access-state">
+								<h1>記事管理を利用できません</h1>
+								<p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p>
+								<a className="cms-secondary-button" href="/account/">アカウントを確認</a>
+							</div>
+						) : (
+							<>
+								<div className="cms-page-heading">
+									<div>
+										<p className="cms-eyebrow">CONTENT LIBRARY</p>
+										<h1>{activeTypeInfo.label}記事</h1>
+										<p>{activeTypeInfo.description}を管理します。</p>
+									</div>
+									<a className="cms-primary-button" href={`/admin/cms/new/?type=${activeType}`}>
+										<span aria-hidden="true">＋</span> 新しい記事
+									</a>
+								</div>
+								<div className="cms-filter-row" aria-label="記事種別の切り替え">
+									{availableTypes.map((item) => (
+										<a key={item.value} className={`cms-filter-button${activeType === item.value ? " is-active" : ""}`} href={`/admin/cms/?type=${item.value}`} aria-current={activeType === item.value ? "page" : undefined}>
+											{item.label}
+										</a>
+									))}
+								</div>
+								<div className="cms-list-controls">
+									<label className="cms-search-field">
+										<span className="cms-visually-hidden">記事を検索</span>
+										<span aria-hidden="true">⌕</span>
+										<input type="search" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="タイトル・slug・概要を検索" maxLength={200} />
+										{isSearching && <span className="cms-searching" role="status">検索中…</span>}
+									</label>
+									<label className="cms-control-select">
+										<span>ステータス</span>
+										<select value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value as ArticleStatus | ""); setListPage(1); }}>
+											<option value="">すべて</option>
+											<option value="draft">下書き</option>
+											<option value="published">公開済み</option>
+											<option value="trash">ゴミ箱</option>
+										</select>
+									</label>
+									<label className="cms-control-select cms-sort-control">
+										<span>並び替え</span>
+										<select value={sort} onChange={(event) => { setSort(event.target.value); setListPage(1); }}>
+											<option value="updated_at:desc">更新日時（新しい順）</option>
+											<option value="updated_at:asc">更新日時（古い順）</option>
+											<option value="created_at:desc">作成日時（新しい順）</option>
+											<option value="created_at:asc">作成日時（古い順）</option>
+											<option value="title:asc">タイトル（昇順）</option>
+											<option value="title:desc">タイトル（降順）</option>
+										</select>
+									</label>
+									<button className="cms-secondary-button cms-reload-button" type="button" onClick={() => setReloadCount((count) => count + 1)} disabled={listLoading}>
+										{listLoading ? "読み込み中…" : "再読み込み"}
+									</button>
+								</div>
+								{listError && (
+									<div className="cms-alert cms-alert-error" role="alert">
+										<strong>記事一覧を読み込めませんでした</strong><span>{listError}</span>
+										<button className="cms-secondary-button" type="button" onClick={() => setReloadCount((count) => count + 1)}>再試行</button>
+									</div>
+								)}
+								<section className="cms-article-list" aria-label={`${activeTypeInfo.label}記事一覧`} aria-busy={listLoading}>
+									{listLoading ? (
+										<div className="cms-empty-state" role="status"><span className="cms-spinner" aria-hidden="true" />記事を読み込んでいます…</div>
+									) : !listError && articles.length === 0 ? (
+										<div className="cms-empty-state">
+											<span className="cms-empty-icon" aria-hidden="true">▤</span>
+											<strong>{searchQuery || statusFilter ? "条件に一致する記事はありません" : "記事はまだありません"}</strong>
+											<span>{searchQuery || statusFilter ? "検索条件やステータスを変更して再度お試しください。" : "新しい記事を作成して、編集を始めましょう。"}</span>
+											{(searchQuery || statusFilter) && <button className="cms-inline-button" type="button" onClick={() => { setSearchInput(""); setSearchQuery(""); setStatusFilter(""); setListPage(1); }}>検索条件をクリア</button>}
+										</div>
+									) : !listError && (
+										<>
+											<div className="cms-table-wrap">
+												<table className="cms-article-table">
+													<thead><tr><th scope="col">記事</th><th scope="col">状態</th><th scope="col">作成者</th><th scope="col">作成日時</th><th scope="col">更新日時</th><th scope="col">公開日時</th></tr></thead>
+													<tbody>
+														{articles.map((item) => (
+															<tr key={item.id}>
+																<td className="cms-table-article">
+																	<span className={`cms-kind-label cms-kind-label-${item.type}`}>{articleTypes.find((type) => type.value === item.type)?.label}</span>
+																	{item.status === "trash" ? <strong>{item.title?.trim() || "無題の記事"}</strong> : <a href={`/admin/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
+																	<small>{item.slug}</small>
+																</td>
+																<td><span className={`cms-article-status cms-article-status-${item.status}`}>{statusLabel(item.status)}</span></td>
+																<td className="cms-author-id" title={item.author_id}>{item.author_id}</td>
+																<td>{formatListDate(item.created_at)}</td>
+																<td>{formatListDate(item.updated_at ?? null)}</td>
+																<td>{formatListDate(item.published_at)}</td>
+															</tr>
+														))}
+													</tbody>
+												</table>
+											</div>
+											<div className="cms-article-cards">
+												{articles.map((item) => (
+													<article className="cms-article-card" key={item.id}>
+														<div className="cms-card-heading">
+															<span className={`cms-kind-label cms-kind-label-${item.type}`}>{articleTypes.find((type) => type.value === item.type)?.label}</span>
+															<span className={`cms-article-status cms-article-status-${item.status}`}>{statusLabel(item.status)}</span>
+														</div>
+														{item.status === "trash" ? <strong className="cms-card-title">{item.title?.trim() || "無題の記事"}</strong> : <a className="cms-card-title" href={`/admin/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
+														<small className="cms-card-slug">{item.slug}</small>
+														<dl>
+															<div><dt>作成者</dt><dd title={item.author_id}>{item.author_id}</dd></div>
+															<div><dt>作成</dt><dd>{formatListDate(item.created_at)}</dd></div>
+															<div><dt>更新</dt><dd>{formatListDate(item.updated_at ?? null)}</dd></div>
+															<div><dt>公開</dt><dd>{formatListDate(item.published_at)}</dd></div>
+														</dl>
+													</article>
+												))}
+											</div>
+										</>
+									)}
+								</section>
+								<div className="cms-pagination">
+									<p>{startIndex}–{endIndex}件 / 全{pagination.total}件 <span>・ {pagination.page} / {pagination.total_pages || 0}ページ</span></p>
+									<div>
+										<button className="cms-secondary-button" type="button" onClick={() => setListPage((page) => Math.max(1, page - 1))} disabled={listLoading || pagination.page <= 1}>前へ</button>
+										<button className="cms-secondary-button" type="button" onClick={() => setListPage((page) => Math.min(pagination.total_pages, page + 1))} disabled={listLoading || pagination.page >= pagination.total_pages}>次へ</button>
+									</div>
+								</div>
+							</>
+						)}
+					</main>
+				</div>
+			</div>
+		);
+	}
+
+	if (roleLoading) {
+		return (
+			<div className="cms-root cms-loading-root">
+				<div className="cms-loading-card"><span className="cms-spinner" aria-hidden="true" /><p role="status">CMSの利用権限を確認しています…</p></div>
+			</div>
+		);
+	}
+
+	if (roleError || !role || role === "user") {
+		return (
+			<div className="cms-root cms-loading-root">
+				<div className="cms-loading-card cms-access-state">
+					{roleError ? <><h1>ログイン状態を確認できませんでした</h1><p role="alert">{roleError}</p><button className="cms-secondary-button" type="button" onClick={() => window.location.reload()}>再読み込み</button></> : <><h1>記事管理を利用できません</h1><p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p><a className="cms-secondary-button" href="/account/">アカウントを確認</a></>}
+				</div>
+			</div>
+		);
+	}
+
+	if (!loaded) {
+		return (
+			<div className="cms-root cms-loading-root">
+				<div className="cms-loading-card">
+					{loadingError ? (
+						<>
+							<div className="cms-error-symbol" aria-hidden="true">!</div>
+							<h1>記事を読み込めませんでした</h1>
+							<p role="alert">{loadingError}</p>
+							<a className="cms-secondary-button" href="/admin/cms/">記事一覧へ戻る</a>
+						</>
+					) : (
+						<>
+							<div className="cms-spinner" aria-hidden="true" />
+							<p role="status">記事を読み込んでいます…</p>
+						</>
+					)}
+				</div>
+			</div>
+		);
+	}
+
+	return (
+		<div className="cms-root cms-editor-root">
+			<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
+				<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+					<span className="cms-brand-mark">y</span>
+					<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
+				</a>
+				<a className="cms-nav-link cms-dashboard-link" href="/admin/">
+					<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
+					<span>管理ダッシュボード</span>
+				</a>
+				<p className="cms-nav-label">コンテンツ</p>
+				<nav className="cms-nav" aria-label="記事種別">
+					{availableTypes.map((item) => (
+						<a
+							key={item.value}
+							className={`cms-nav-link${currentType === item.value ? " is-active" : ""}`}
+							href={`/admin/cms/?type=${item.value}`}
+							aria-current={currentType === item.value ? "page" : undefined}
+						>
+							<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
+							<span>{item.label}</span>
+						</a>
+					))}
+				</nav>
+				<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+					<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
+				</a>
+				<div className="cms-sidebar-footer">
+					<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
+					<a className="cms-account-link" href="/account/">
+						<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
+						<span aria-hidden="true">↗</span>
+					</a>
+				</div>
+			</aside>
+
+			<div className="cms-main">
+				<header className="cms-topbar">
+					<button
+						className="cms-mobile-menu"
+						type="button"
+						aria-label="ナビゲーションを開閉"
+						aria-expanded={sidebarOpen}
+						onClick={() => setSidebarOpen((open) => !open)}
+					>☰</button>
+					<div className="cms-breadcrumb">
+						<a href={`/admin/cms/?type=${currentType}`}>{editorTypeInfo.label}</a>
+						<span aria-hidden="true">/</span>
+						<strong>{createMode ? "新規記事" : "編集"}</strong>
+					</div>
+					<div className="cms-topbar-actions">
+						<StatusIndicator state={saveState} />
+						<button
+							className="cms-primary-button cms-save-button"
+							type="button"
+							onClick={saveArticle}
+							disabled={!canSave}
+						>
+							{saving ? <><span className="cms-button-spinner" aria-hidden="true" />保存中</> : createMode ? "記事を作成" : "保存"}
+						</button>
+					</div>
+				</header>
+
+				<main className="cms-editor-page">
+					{taxonomyError && (
+						<div className="cms-alert cms-alert-error" role="alert">
+							<strong>カテゴリー・タグを読み込めませんでした</strong><span>{taxonomyError}</span>
+							<button type="button" className="cms-inline-button" onClick={() => {
+								const controller = new AbortController();
+								void loadTaxonomy(controller.signal);
+							}}>再試行</button>
+						</div>
+					)}
+					{!taxonomyError && taxonomyLoading && <div className="cms-empty-state" role="status">カテゴリー・タグを読み込んでいます…</div>}
+					{saveError && (
+						<div className={`cms-alert ${saveState === "conflict" || saveState === "locked" ? "cms-alert-warning" : "cms-alert-error"}`} role="alert">
+							<strong>{saveState === "conflict"
+								? saveError.includes("他のユーザーによって更新") ? "バージョン競合" : "保存競合"
+								: saveState === "locked" ? "編集ロックによる保存拒否" : "保存できませんでした"}</strong>
+							<span>{saveError}</span>
+							{(saveState === "conflict" || saveState === "locked") && (
+								<div className="cms-alert-actions">
+									<button type="button" className="cms-inline-button" onClick={downloadCurrentDraft}>現在の編集をJSONで保存</button>
+									<button type="button" className="cms-inline-button" onClick={reloadLatest}>最新記事を読み込む</button>
+								</div>
+							)}
+						</div>
+					)}
+
+					<div className="cms-editor-toolbar">
+						<div>
+							<p className="cms-eyebrow">{createMode ? "CREATE ARTICLE" : "EDIT ARTICLE"} <span className="cms-kind-pill">{editorTypeInfo.label}</span></p>
+							<h1>{createMode ? "新しい記事を作成" : form.title.trim() || article?.title?.trim() || "無題の記事"}</h1>
+						</div>
+						{!createMode && <span className="cms-version-label">version <strong>{version}</strong></span>}
+					</div>
+
+					<div className={`cms-edit-grid${settingsOpen ? "" : " cms-settings-closed"}`}>
+						<section className="cms-writing-column" aria-label="記事本文">
+							{createMode && (
+								<div className="cms-field cms-type-field">
+									<label htmlFor="cms-type">記事種別</label>
+									<select id="cms-type" value={form.type} onChange={(event) => updateForm("type", event.target.value)}>
+										{availableTypes.map((item) => <option value={item.value} key={item.value}>{item.label} — {item.description}</option>)}
+									</select>
+								</div>
+							)}
+							<div className="cms-field cms-slug-field">
+								<label htmlFor="cms-slug">スラッグ <span className="cms-required">必須</span></label>
+								{createMode ? (
+									<>
+										<div className="cms-slug-input">
+											<span>{form.type}/</span>
+											<input
+												id="cms-slug"
+												value={form.slug}
+												onChange={(event) => updateForm("slug", event.target.value)}
+												maxLength={120}
+												autoComplete="off"
+												spellCheck={false}
+												placeholder="getting-started"
+												required
+											/>
+										</div>
+										<p className="cms-field-help">半角英小文字・数字・ハイフンのみ。作成後は変更できません。</p>
+									</>
+								) : (
+									<div className="cms-slug-readonly">{article?.slug}</div>
+								)}
+							</div>
+							<div className="cms-field cms-title-field">
+								<label htmlFor="cms-title">記事タイトル</label>
+								<input
+									id="cms-title"
+									className="cms-title-input"
+									value={form.title}
+									onChange={(event) => updateForm("title", event.target.value)}
+									maxLength={300}
+									placeholder="記事のタイトルを入力"
+								/>
+							</div>
+							<div className="cms-field cms-description-field">
+								<label htmlFor="cms-description">概要</label>
+								<textarea
+									id="cms-description"
+									value={form.description}
+									onChange={(event) => updateForm("description", event.target.value)}
+									maxLength={5000}
+									rows={2}
+									placeholder="記事の内容を短く紹介します"
+								/>
+							</div>
+							<div className="cms-editor-heading">
+								<div><h2>本文</h2><p>ブロックを入力。行頭の「/」からブロックを追加できます。</p></div>
+								<span>BlockNote</span>
+							</div>
+							<BlockNoteSurface
+								key={editorKey}
+								initialContent={content}
+								onChange={handleEditorChange}
+								onReady={handleEditorReady}
+							/>
+						</section>
+
+						{settingsOpen && (
+							<aside className="cms-settings-panel" aria-label="記事の設定">
+								<div className="cms-settings-heading">
+									<div><p className="cms-eyebrow">ARTICLE SETTINGS</p><h2>設定</h2></div>
+									<button type="button" className="cms-icon-button cms-settings-collapse" onClick={() => setSettingsOpen(false)} aria-label="設定パネルを閉じる">×</button>
+								</div>
+								<div className="cms-field">
+									<label htmlFor="cms-category">カテゴリー</label>
+									<select
+										id="cms-category"
+										value={form.categoryId}
+										disabled={taxonomyLoading || Boolean(taxonomyError)}
+										onChange={(event) => updateForm("categoryId", event.target.value)}
+									>
+										<option value="">未設定</option>
+										{categoryOptions.map((option) => <option value={option.id} key={option.id}>{option.label}</option>)}
+										{form.categoryId && !categoryOptions.some((option) => option.id === form.categoryId) && (
+											<option value={form.categoryId}>
+												{selectedCategory ? `削除済みカテゴリー: ${selectedCategory.name}` : `未登録カテゴリー: ${form.categoryId}`}
+											</option>
+										)}
+									</select>
+									<p className="cms-field-help">記事種別に対応するカテゴリーを1つ選択できます。</p>
+								</div>
+								<div className="cms-field">
+									<div className="cms-tag-picker-heading"><label htmlFor="cms-tag-search">タグ <span>{form.tags.length}/10</span></label></div>
+									{selectedTagNames.length > 0 && (
+										<ul className="cms-selected-tags" aria-label="選択済みタグ">
+											{selectedTagNames.map((tag) => (
+												<li key={`${tag.id}-${tag.name}`}>
+													<span>{tag.name}{tag.deleted && "（削除済み）"}{!tag.registered && "（既存の未登録タグ）"}</span>
+													<button type="button" onClick={() => updateTags(formRef.current.tags.filter((entry) => entry !== tag.id))} aria-label={`${tag.name}を解除`}>×</button>
+												</li>
+											))}
+										</ul>
+									)}
+									<input
+										id="cms-tag-search"
+										type="search"
+										value={tagSearch}
+										onChange={(event) => setTagSearch(event.target.value)}
+										placeholder="既存タグを検索"
+										disabled={taxonomyLoading || Boolean(taxonomyError)}
+									/>
+									<div className="cms-tag-options" aria-label="既存タグ一覧">
+										{visibleTags.length === 0 ? <span className="cms-field-help">一致するタグはありません。</span> : visibleTags.slice(0, 30).map((tag) => {
+											const selected = form.tags.includes(tag.id);
+											return (
+												<label className="cms-tag-option" key={tag.id}>
+													<input
+														type="checkbox"
+														checked={selected}
+														disabled={taxonomyLoading || Boolean(taxonomyError) || (!selected && form.tags.length >= 10)}
+														onChange={(event) => updateTags(event.target.checked
+															? [...formRef.current.tags, tag.id]
+															: formRef.current.tags.filter((id) => id !== tag.id))}
+													/>
+													<span>{tag.name}</span>
+												</label>
+											);
+										})}
+									</div>
+									<p className="cms-field-help">既存タグを再利用してください。最大10個まで選択できます。</p>
+									<a className="cms-inline-button" href="/admin/cms/taxonomy/">タグを管理</a>
+								</div>
+								<div className="cms-field">
+									<label htmlFor="cms-thumbnail">サムネイルURL</label>
+									<input id="cms-thumbnail" type="text" inputMode="url" value={form.thumbnailUrl} onChange={(event) => updateForm("thumbnailUrl", event.target.value)} placeholder="https://example.com/image.jpg" />
+									<p className="cms-field-help">https:// または / から始まるURL。画像アップロードには対応していません。</p>
+								</div>
+								<div className="cms-settings-divider" />
+								<p className="cms-settings-section-label">検索エンジン表示</p>
+								<div className="cms-field">
+									<label htmlFor="cms-seo-title">SEO title</label>
+									<input id="cms-seo-title" value={form.seoTitle} onChange={(event) => updateForm("seoTitle", event.target.value)} maxLength={300} placeholder="未入力時は記事タイトルを使用" />
+								</div>
+								<div className="cms-field">
+									<label htmlFor="cms-seo-description">SEO description</label>
+									<textarea id="cms-seo-description" rows={4} value={form.seoDescription} onChange={(event) => updateForm("seoDescription", event.target.value)} maxLength={5000} placeholder="検索結果に表示する説明文" />
+								</div>
+								{article?.updated_at && (
+									<div className="cms-settings-meta"><span>最終更新</span><strong>{formatUpdatedAt(article.updated_at)}</strong></div>
+								)}
+							</aside>
+						)}
+					</div>
+					{!settingsOpen && (
+						<button className="cms-settings-reopen" type="button" onClick={() => setSettingsOpen(true)}>設定パネルを開く</button>
+					)}
+				</main>
+			</div>
+		</div>
+	);
+}

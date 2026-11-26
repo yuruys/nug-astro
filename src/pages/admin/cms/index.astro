@@ -1,0 +1,21 @@
+---
+import CmsAdmin from '../../../components/cms/CmsAdmin';
+
+const requestedType = Astro.url.searchParams.get('type');
+const hasArticleType = requestedType === 'guide' || requestedType === 'news' || requestedType === 'wiki';
+const initialType = hasArticleType ? requestedType : 'guide';
+const mode = hasArticleType ? 'list' : 'dashboard';
+---
+
+<!doctype html>
+<html lang="ja">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+		<meta name="robots" content="noindex, nofollow" />
+		<title>{mode === 'dashboard' ? 'CMSホーム' : '記事一覧'} | yuruport CMS</title>
+	</head>
+	<body>
+		<CmsAdmin client:only="react" mode={mode} initialType={initialType} />
+	</body>
+</html>

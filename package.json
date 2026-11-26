@@ -14,13 +14,21 @@
     "astro": "astro"
   },
   "dependencies": {
+    "@astrojs/react": "^7.1.9",
     "@astrojs/sitemap": "^3.7.4",
     "@astrojs/starlight": "^0.41.10",
+    "@blocknote/core": "^0.57.0",
+    "@blocknote/mantine": "^0.57.0",
+    "@blocknote/react": "^0.57.0",
+    "@mantine/core": "^9.8.2",
+    "@mantine/hooks": "^9.8.2",
     "@milkdown/crepe": "^7.23.0",
     "@toast-ui/editor": "3.2.2",
     "astro": "^7.2.5",
     "dompurify": "^3.4.17",
-    "marked": "^18.0.14"
+    "marked": "^18.0.14",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "overrides": {
     "@toast-ui/editor": {
@@ -32,6 +40,8 @@
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.10",
+    "@types/react": "^19.3.2",
+    "@types/react-dom": "^19.3.0",
     "pagefind": "^1.5.2",
     "typescript": "^6.0.3",
     "wrangler": "^4.135.0"

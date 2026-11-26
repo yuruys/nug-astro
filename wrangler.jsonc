@@ -1,13 +1,19 @@
 {
-  "name": "nug-astro",
-  "compatibility_date": "2026-09-21",
-
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "nugbase-db",
-      "database_id": "d6e7e462-b36e-4387-b14b-5dfa3fb2c044",
-      "remote": false
-    }
-  ]
+    "name": "nug-astro",
+    "compatibility_date": "2026-09-21",
+    "d1_databases": [
+        {
+            "binding": "DB",
+            "database_name": "nugbase-db",
+            "database_id": "d6e7e462-b36e-4387-b14b-5dfa3fb2c044",
+            "remote": false
+        },
+        {
+            "binding": "CMS_DB",
+            "database_name": "yuruport-cms-db",
+            "database_id": "3d922d88-f96f-4496-bccb-917f9da96c74",
+            "remote": false,
+            "migrations_dir": "cms-migrations"
+        }
+    ]
 }
