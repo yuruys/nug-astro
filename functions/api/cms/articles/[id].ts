@@ -41,10 +41,34 @@ interface DraftRow {
 }
 
 interface LockRow {
-	active: number;
+	user_id: string;
 }
 
-function hasOnlyAllowedKeys(body: Record<string, unknown>, allowedKeys: readonly string[]): boolean {
+interface D1ExecResult {
+	meta?: {
+		changes?: number;
+	};
+}
+
+/**
+ * Normalize a dynamic route parameter into a single article ID.
+ */
+function getArticleId(
+	value: string | string[] | undefined,
+): string | null {
+	const articleId = Array.isArray(value) ? value[0] : value;
+
+	if (typeof articleId !== "string" || articleId.length === 0) {
+		return null;
+	}
+
+	return articleId;
+}
+
+function hasOnlyAllowedKeys(
+	body: Record<string, unknown>,
+	allowedKeys: readonly string[],
+): boolean {
 	const allowed = new Set(allowedKeys);
 	return Object.keys(body).every((key) => allowed.has(key));
 }
@@ -60,9 +84,14 @@ function optionalText(
 	}
 
 	const value = body[key];
-	if (value === null && (key === "category_id" || key === "thumbnail_url" || key.startsWith("seo_"))) {
+
+	if (
+		value === null &&
+		(key === "category_id" || key === "thumbnail_url" || key.startsWith("seo_"))
+	) {
 		return null;
 	}
+
 	if (typeof value !== "string" || value.length > maxLength) {
 		return undefined;
 	}
@@ -70,378 +99,600 @@ function optionalText(
 	return value;
 }
 
-export const onRequestGet = withCmsApi({}, async ({ env, params }, user) => {
-	const articleId = params.id;
-	if (!isValidArticleId(articleId)) {
-		return errorResponse("記事IDが不正です。", 400);
-	}
-
-	const db = getCmsDatabase(env);
-	const article = await db.prepare(`
-		SELECT id, type, slug, status, author_id, created_at, updated_at, published_at, published_commit_sha
-		FROM cms_articles
-		WHERE id = ?
-		LIMIT 1
-	`).bind(articleId).first<ArticleRow>();
-
-	if (!article) {
-		return errorResponse("記事が見つかりません。", 404);
-	}
-	if (!canManageArticleType(user, article.type)) {
-		return errorResponse("この記事を閲覧する権限がありません。", 403);
-	}
-
-	const draft = await db.prepare(`
-		SELECT
-			content_json, version, updated_by, created_at, updated_at,
-			title, description, category_id, tags_json,
-			thumbnail_url, seo_title, seo_description
-		FROM cms_drafts
-		WHERE article_id = ?
-		LIMIT 1
-	`).bind(articleId).first<DraftRow>();
-
-	if (!draft) {
-		throw new Error("CMS article draft is missing");
-	}
-
-	const content = parseBlockNoteContent(draft.content_json);
-	if (!content) {
-		throw new Error("Stored CMS draft content is invalid");
-	}
-
-	return successResponse({
-		article,
-		draft: {
-			content_json: content.content,
-			version: draft.version,
-			updated_by: draft.updated_by,
-			created_at: draft.created_at,
-			updated_at: draft.updated_at,
-			title: draft.title,
-			description: draft.description,
-			category_id: draft.category_id,
-			tags: parseStoredTags(draft.tags_json),
-			thumbnail_url: draft.thumbnail_url,
-			seo_title: draft.seo_title,
-			seo_description: draft.seo_description,
-		},
-	});
-});
-
-export const onRequestPut = withCmsApi({}, async ({ request, env, params }, user) => {
-	const articleId = params.id;
-	if (!isValidArticleId(articleId)) {
-		return errorResponse("記事IDが不正です。", 400);
-	}
-
-	const body = await readJsonObject(request);
-	if (!body) {
-		return errorResponse("JSONオブジェクトのリクエストが必要です。", 400);
-	}
-
-	const allowedKeys = [
-		"version",
-		"content_json",
-		"title",
-		"description",
-		"category_id",
-		"tags",
-		"thumbnail_url",
-		"seo_title",
-		"seo_description",
-	];
-	if (!hasOnlyAllowedKeys(body, allowedKeys)) {
-		return errorResponse("許可されていない項目が含まれています。", 400);
-	}
-
-	if (!Number.isSafeInteger(body.version) || (body.version as number) < 1) {
-		return errorResponse("保存元のバージョンを指定してください。", 400);
-	}
-	const expectedVersion = body.version as number;
-	if (!("content_json" in body)) {
-		return errorResponse("本文JSONを指定してください。", 400);
-	}
-	if ("thumbnail_url" in body && !isValidThumbnailUrl(body.thumbnail_url)) {
-		return errorResponse("サムネイルURLが不正です。", 400);
-	}
-	const content = parseBlockNoteContent(body.content_json);
-	if (!content) {
-		return errorResponse("本文はBlockNote形式のJSON配列で指定してください。", 400);
-	}
-
-	const db = getCmsDatabase(env);
-	const article = await db.prepare(`
-		SELECT id, type, slug, status, author_id, created_at, updated_at, published_at, published_commit_sha
-		FROM cms_articles
-		WHERE id = ?
-		LIMIT 1
-	`).bind(articleId).first<ArticleRow>();
-
-	if (!article) {
-		return errorResponse("記事が見つかりません。", 404);
-	}
-	if (!canManageArticleType(user, article.type)) {
-		return errorResponse("この記事を編集する権限がありません。", 403);
-	}
-	if (article.status === "trash") {
-		return errorResponse("ゴミ箱内の記事は更新できません。", 409);
-	}
-
-	const current = await db.prepare(`
-		SELECT content_json, version, updated_by, created_at, updated_at,
-			title, description, category_id, tags_json, thumbnail_url, seo_title, seo_description
-		FROM cms_drafts
-		WHERE article_id = ?
-		LIMIT 1
-	`).bind(articleId).first<DraftRow>();
-	if (!current) {
-		throw new Error("CMS article draft is missing");
-	}
-
-	const lock = await db.prepare(`
-		SELECT 1 AS active
-		FROM cms_edit_locks
-		WHERE article_id = ?
-			AND datetime(expires_at) > datetime('now')
-		LIMIT 1
-	`).bind(articleId).first<LockRow>();
-	if (lock) {
-		return errorResponse("有効な編集ロックがあるため更新できません。", 409);
-	}
-	if (current.version !== expectedVersion) {
-		return errorResponse("記事が他のユーザーによって更新されています。再読み込みしてください。", 409);
-	}
-
-	const title = optionalText(body, "title", 300, current.title);
-	const description = optionalText(body, "description", 5000, current.description);
-	const categoryId = optionalText(body, "category_id", 200, current.category_id);
-	const thumbnailUrl = optionalText(body, "thumbnail_url", 2048, current.thumbnail_url);
-	const seoTitle = optionalText(body, "seo_title", 300, current.seo_title);
-	const seoDescription = optionalText(body, "seo_description", 5000, current.seo_description);
-	const tags = "tags" in body ? parseTags(body.tags) : parseStoredTags(current.tags_json);
-
-	if (
-		title === undefined || title === null ||
-		description === undefined || description === null ||
-		categoryId === undefined ||
-		thumbnailUrl === undefined ||
-		seoTitle === undefined ||
-		seoDescription === undefined ||
-		!tags
-	) {
-		return errorResponse("記事メタデータの形式または文字数が不正です。", 400);
-	}
-	if (tags.length > 10) {
-		return errorResponse("タグは1記事につき10個までです。", 400);
-	}
-	const taxonomyError = await validateCmsArticleTaxonomy(
-		db,
-		article.type,
-		categoryId,
-		tags,
-		current.category_id,
-		parseStoredTags(current.tags_json),
-	);
-	if (taxonomyError) return taxonomyError;
-
-	const timestamp = new Date().toISOString();
-	const auditId = crypto.randomUUID();
-	const update = db.prepare(`
-		UPDATE cms_drafts
-		SET
-			content_json = ?,
-			version = version + 1,
-			updated_by = ?,
-			updated_at = ?,
-			title = ?,
-			description = ?,
-			category_id = ?,
-			tags_json = ?,
-			thumbnail_url = ?,
-			seo_title = ?,
-			seo_description = ?
-		WHERE article_id = ?
-			AND version = ?
-			AND EXISTS (
-				SELECT 1 FROM cms_articles
-				WHERE cms_articles.id = cms_drafts.article_id
-					AND cms_articles.status IN ('draft', 'published')
-			)
-			AND NOT EXISTS (
-				SELECT 1 FROM cms_edit_locks
-				WHERE cms_edit_locks.article_id = cms_drafts.article_id
-					AND datetime(cms_edit_locks.expires_at) > datetime('now')
-			)
-	`).bind(
-		content.serialized,
-		user.id,
-		timestamp,
-		title,
-		description,
-		categoryId,
-		JSON.stringify(tags),
-		thumbnailUrl,
-		seoTitle,
-		seoDescription,
-		articleId,
-		expectedVersion,
+/**
+ * Hash a lock token using SHA-256.
+ *
+ * The plaintext token is never stored in the database.
+ */
+async function hashLockToken(token: string): Promise<string> {
+	const digest = await crypto.subtle.digest(
+		"SHA-256",
+		new TextEncoder().encode(token),
 	);
 
-	const results = await db.batch<D1ExecResult>([
-		update,
-		db.prepare(`
-			INSERT INTO cms_audit_logs (id, actor_id, action, target_type, target_id, details_json)
-			SELECT ?, ?, 'article.draft_saved', 'article', ?, ?
-			WHERE changes() = 1
-		`).bind(
-			auditId,
-			user.id,
-			articleId,
-			JSON.stringify({ version: expectedVersion + 1 }),
-		),
-		db.prepare(`
-			UPDATE cms_articles
-			SET updated_at = datetime('now')
+	return Array.from(new Uint8Array(digest))
+		.map((byte) => byte.toString(16).padStart(2, "0"))
+		.join("");
+}
+
+/**
+ * GET /api/cms/articles/:id
+ *
+ * Return article information and its current draft.
+ */
+export const onRequestGet = withCmsApi(
+	{},
+	async ({ env, params }, user) => {
+		const articleId = getArticleId(params.id);
+
+		if (!articleId) {
+			return errorResponse("記事IDが指定されていません。", 400);
+		}
+
+		if (!isValidArticleId(articleId)) {
+			return errorResponse("記事IDが不正です。", 400);
+		}
+
+		const db = getCmsDatabase(env);
+
+		const article = await db.prepare(`
+			SELECT
+				id, type, slug, status, author_id,
+				created_at, updated_at, published_at, published_commit_sha
+			FROM cms_articles
 			WHERE id = ?
-				AND status IN ('draft', 'published')
-				AND EXISTS (
-					SELECT 1 FROM cms_drafts
-					WHERE cms_drafts.article_id = cms_articles.id
-						AND cms_drafts.version = ?
-						AND cms_drafts.updated_by = ?
-						AND cms_drafts.updated_at = ?
-				)
-		`).bind(articleId, expectedVersion + 1, user.id, timestamp),
-	]);
-
-	const changed = results[0]?.meta?.changes;
-	if (changed !== 1) {
-		const latest = await db.prepare(`
-			SELECT d.version, a.status,
-				(SELECT l.user_id FROM cms_edit_locks AS l
-				 WHERE l.article_id = a.id AND datetime(l.expires_at) > datetime('now')
-				 LIMIT 1) AS lock_user_id
-			FROM cms_articles AS a
-			LEFT JOIN cms_drafts AS d ON d.article_id = a.id
-			WHERE a.id = ?
 			LIMIT 1
-		`).bind(articleId).first<{
-			version: number | null;
-			status: CmsArticleStatus;
-			lock_user_id: string | null;
-		}>();
+		`).bind(articleId).first<ArticleRow>();
 
-		if (!latest) {
+		if (!article) {
 			return errorResponse("記事が見つかりません。", 404);
 		}
-		if (latest.lock_user_id) {
-			return errorResponse("有効な編集ロックがあるため更新できません。", 409);
+
+		if (!canManageArticleType(user, article.type)) {
+			return errorResponse("この記事を閲覧する権限がありません。", 403);
 		}
-		if (latest.status === "trash") {
+
+		const draft = await db.prepare(`
+			SELECT
+				content_json, version, updated_by, created_at, updated_at,
+				title, description, category_id, tags_json,
+				thumbnail_url, seo_title, seo_description
+			FROM cms_drafts
+			WHERE article_id = ?
+			LIMIT 1
+		`).bind(articleId).first<DraftRow>();
+
+		if (!draft) {
+			throw new Error("CMS article draft is missing");
+		}
+
+		const content = parseBlockNoteContent(draft.content_json);
+
+		if (!content) {
+			throw new Error("Stored CMS draft content is invalid");
+		}
+
+		return successResponse({
+			article,
+			draft: {
+				content_json: content.content,
+				version: draft.version,
+				updated_by: draft.updated_by,
+				created_at: draft.created_at,
+				updated_at: draft.updated_at,
+				title: draft.title,
+				description: draft.description,
+				category_id: draft.category_id,
+				tags: parseStoredTags(draft.tags_json),
+				thumbnail_url: draft.thumbnail_url,
+				seo_title: draft.seo_title,
+				seo_description: draft.seo_description,
+			},
+		});
+	},
+);
+
+/**
+ * PUT /api/cms/articles/:id
+ *
+ * Save the current user's draft.
+ * Saving requires a valid lock token and matching version.
+ */
+export const onRequestPut = withCmsApi(
+	{},
+	async ({ request, env, params }, user) => {
+		const articleId = getArticleId(params.id);
+
+		if (!articleId) {
+			return errorResponse("記事IDが指定されていません。", 400);
+		}
+
+		if (!isValidArticleId(articleId)) {
+			return errorResponse("記事IDが不正です。", 400);
+		}
+
+		const body = await readJsonObject(request);
+
+		if (!body) {
+			return errorResponse("JSONオブジェクトのリクエストが必要です。", 400);
+		}
+
+		const allowedKeys = [
+			"version",
+			"lock_token",
+			"content_json",
+			"title",
+			"description",
+			"category_id",
+			"tags",
+			"thumbnail_url",
+			"seo_title",
+			"seo_description",
+		];
+
+		if (!hasOnlyAllowedKeys(body, allowedKeys)) {
+			return errorResponse("許可されていない項目が含まれています。", 400);
+		}
+
+		if (!Number.isSafeInteger(body.version) || (body.version as number) < 1) {
+			return errorResponse("保存元のバージョンを指定してください。", 400);
+		}
+
+		const expectedVersion = body.version as number;
+
+		if (
+			typeof body.lock_token !== "string" ||
+			!/^[a-f0-9]{64}$/i.test(body.lock_token)
+		) {
+			return errorResponse("有効なロックトークンを指定してください。", 400);
+		}
+
+		const lockToken = body.lock_token;
+
+		if (!("content_json" in body)) {
+			return errorResponse("本文JSONを指定してください。", 400);
+		}
+
+		if ("thumbnail_url" in body && !isValidThumbnailUrl(body.thumbnail_url)) {
+			return errorResponse("サムネイルURLが不正です。", 400);
+		}
+
+		const content = parseBlockNoteContent(body.content_json);
+
+		if (!content) {
+			return errorResponse("本文はBlockNote形式のJSON配列で指定してください。", 400);
+		}
+
+		const lockTokenHash = await hashLockToken(lockToken);
+
+		const db = getCmsDatabase(env);
+
+		const article = await db.prepare(`
+			SELECT
+				id, type, slug, status, author_id,
+				created_at, updated_at, published_at, published_commit_sha
+			FROM cms_articles
+			WHERE id = ?
+			LIMIT 1
+		`).bind(articleId).first<ArticleRow>();
+
+		if (!article) {
+			return errorResponse("記事が見つかりません。", 404);
+		}
+
+		if (!canManageArticleType(user, article.type)) {
+			return errorResponse("この記事を編集する権限がありません。", 403);
+		}
+
+		if (article.status === "trash") {
 			return errorResponse("ゴミ箱内の記事は更新できません。", 409);
 		}
-		return errorResponse("記事が他のユーザーによって更新されています。再読み込みしてください。", 409);
-	}
 
-	return successResponse({
-		article_id: articleId,
-		version: expectedVersion + 1,
-		updated_by: user.id,
-		updated_at: timestamp,
-	});
-});
+		const current = await db.prepare(`
+			SELECT
+				content_json, version, updated_by, created_at, updated_at,
+				title, description, category_id, tags_json,
+				thumbnail_url, seo_title, seo_description
+			FROM cms_drafts
+			WHERE article_id = ?
+			LIMIT 1
+		`).bind(articleId).first<DraftRow>();
 
-export const onRequestDelete = withCmsApi({}, async ({ env, params }, user) => {
-	const articleId = params.id;
-	if (!isValidArticleId(articleId)) {
-		return errorResponse("記事IDが不正です。", 400);
-	}
+		if (!current) {
+			throw new Error("CMS article draft is missing");
+		}
 
-	const db = getCmsDatabase(env);
-	const article = await db.prepare(`
-		SELECT id, type, slug, status, author_id, created_at, updated_at, published_at, published_commit_sha
-		FROM cms_articles
-		WHERE id = ?
-		LIMIT 1
-	`).bind(articleId).first<ArticleRow>();
+		// The current user must own a valid, unexpired lock.
+		const lock = await db.prepare(`
+			SELECT user_id
+			FROM cms_edit_locks
+			WHERE article_id = ?
+				AND user_id = ?
+				AND token_hash = ?
+				AND datetime(expires_at) > datetime('now')
+			LIMIT 1
+		`).bind(
+			articleId,
+			user.id,
+			lockTokenHash,
+		).first<LockRow>();
 
-	if (!article) {
-		return errorResponse("記事が見つかりません。", 404);
-	}
-	if (!canManageArticleType(user, article.type)) {
-		return errorResponse("この記事をゴミ箱へ移動する権限がありません。", 403);
-	}
-	if (article.status === "trash") {
-		return errorResponse("記事は既にゴミ箱にあります。", 409);
-	}
+		if (!lock) {
+			const activeLock = await db.prepare(`
+				SELECT user_id
+				FROM cms_edit_locks
+				WHERE article_id = ?
+					AND datetime(expires_at) > datetime('now')
+				LIMIT 1
+			`).bind(articleId).first<LockRow>();
 
-	const trashId = crypto.randomUUID();
-	const auditId = crypto.randomUUID();
-	const lock = await db.prepare(`
-		SELECT 1 AS active FROM cms_edit_locks
-		WHERE article_id = ? AND datetime(expires_at) > datetime('now')
-		LIMIT 1
-	`).bind(articleId).first<LockRow>();
-	if (lock) {
-		return errorResponse("有効な編集ロックがあるためゴミ箱へ移動できません。", 409);
-	}
+			if (activeLock && activeLock.user_id !== user.id) {
+				return errorResponse(
+					"この記事は他のユーザーが編集中です。保存できません。",
+					409,
+				);
+			}
 
-	const results = await db.batch<D1ExecResult>([
-		db.prepare(`
-			INSERT INTO cms_trash (id, article_id, deleted_by, expires_at, previous_status)
-			SELECT ?, id, ?, datetime('now', '+30 days'), status
-			FROM cms_articles
-			WHERE id = ?
-				AND status = ?
-				AND NOT EXISTS (
-					SELECT 1 FROM cms_edit_locks
-					WHERE cms_edit_locks.article_id = cms_articles.id
+			return errorResponse(
+				"編集ロックが無効です。ロックを再取得してから保存してください。",
+				409,
+			);
+		}
+
+		if (current.version !== expectedVersion) {
+			return errorResponse(
+				"記事が他のユーザーによって更新されています。再読み込みしてください。",
+				409,
+			);
+		}
+
+		const title = optionalText(body, "title", 300, current.title);
+		const description = optionalText(body, "description", 5000, current.description);
+		const categoryId = optionalText(body, "category_id", 200, current.category_id);
+		const thumbnailUrl = optionalText(body, "thumbnail_url", 2048, current.thumbnail_url);
+		const seoTitle = optionalText(body, "seo_title", 300, current.seo_title);
+		const seoDescription = optionalText(body, "seo_description", 5000, current.seo_description);
+		const tags = "tags" in body
+			? parseTags(body.tags)
+			: parseStoredTags(current.tags_json);
+
+		if (
+			title === undefined || title === null ||
+			description === undefined || description === null ||
+			categoryId === undefined ||
+			thumbnailUrl === undefined ||
+			seoTitle === undefined ||
+			seoDescription === undefined ||
+			!tags
+		) {
+			return errorResponse("記事メタデータの形式または文字数が不正です。", 400);
+		}
+
+		if (tags.length > 10) {
+			return errorResponse("タグは1記事につき10個までです。", 400);
+		}
+
+		const taxonomyError = await validateCmsArticleTaxonomy(
+			db,
+			article.type,
+			categoryId,
+			tags,
+			current.category_id,
+			parseStoredTags(current.tags_json),
+		);
+
+		if (taxonomyError) {
+			return taxonomyError;
+		}
+
+		const timestamp = new Date().toISOString();
+		const auditId = crypto.randomUUID();
+
+		const update = db.prepare(`
+			UPDATE cms_drafts
+			SET
+				content_json = ?,
+				version = version + 1,
+				updated_by = ?,
+				updated_at = ?,
+				title = ?,
+				description = ?,
+				category_id = ?,
+				tags_json = ?,
+				thumbnail_url = ?,
+				seo_title = ?,
+				seo_description = ?
+			WHERE article_id = ?
+				AND version = ?
+				AND EXISTS (
+					SELECT 1
+					FROM cms_articles
+					WHERE cms_articles.id = cms_drafts.article_id
+						AND cms_articles.status IN ('draft', 'published')
+				)
+				AND EXISTS (
+					SELECT 1
+					FROM cms_edit_locks
+					WHERE cms_edit_locks.article_id = cms_drafts.article_id
+						AND cms_edit_locks.user_id = ?
+						AND cms_edit_locks.token_hash = ?
 						AND datetime(cms_edit_locks.expires_at) > datetime('now')
 				)
-		`).bind(trashId, user.id, articleId, article.status),
-		db.prepare(`
-			UPDATE cms_articles
-			SET status = 'trash', updated_at = datetime('now')
-			WHERE id = ?
-				AND status = ?
-				AND EXISTS (SELECT 1 FROM cms_trash WHERE id = ? AND article_id = ?)
-		`).bind(articleId, article.status, trashId, articleId),
-		db.prepare(`
-			INSERT INTO cms_audit_logs (id, actor_id, action, target_type, target_id, details_json)
-			SELECT ?, ?, 'article.trashed', 'article', ?, ?
-			WHERE changes() = 1
 		`).bind(
-			auditId,
+			content.serialized,
 			user.id,
+			timestamp,
+			title,
+			description,
+			categoryId,
+			JSON.stringify(tags),
+			thumbnailUrl,
+			seoTitle,
+			seoDescription,
 			articleId,
-			JSON.stringify({ previous_status: article.status, trash_id: trashId, retention_days: 30 }),
-		),
-	]);
+			expectedVersion,
+			user.id,
+			lockTokenHash,
+		);
 
-	if (results[0]?.meta?.changes !== 1 || results[1]?.meta?.changes !== 1) {
-		const current = await db.prepare(`
-			SELECT status,
-				(SELECT user_id FROM cms_edit_locks
-				 WHERE article_id = cms_articles.id AND datetime(expires_at) > datetime('now')
-				 LIMIT 1) AS lock_user_id
+		const results = await db.batch<D1ExecResult>([
+			update,
+			db.prepare(`
+				INSERT INTO cms_audit_logs (
+					id, actor_id, action, target_type, target_id, details_json
+				)
+				SELECT ?, ?, 'article.draft_saved', 'article', ?, ?
+				WHERE changes() = 1
+			`).bind(
+				auditId,
+				user.id,
+				articleId,
+				JSON.stringify({ version: expectedVersion + 1 }),
+			),
+			db.prepare(`
+				UPDATE cms_articles
+				SET updated_at = datetime('now')
+				WHERE id = ?
+					AND status IN ('draft', 'published')
+					AND EXISTS (
+						SELECT 1
+						FROM cms_drafts
+						WHERE cms_drafts.article_id = cms_articles.id
+							AND cms_drafts.version = ?
+							AND cms_drafts.updated_by = ?
+							AND cms_drafts.updated_at = ?
+					)
+			`).bind(
+				articleId,
+				expectedVersion + 1,
+				user.id,
+				timestamp,
+			),
+		]);
+
+		const changed = results[0]?.meta?.changes ?? 0;
+
+		if (changed !== 1) {
+			const latest = await db.prepare(`
+				SELECT
+					d.version,
+					a.status,
+					(
+						SELECT l.user_id
+						FROM cms_edit_locks AS l
+						WHERE l.article_id = a.id
+							AND datetime(l.expires_at) > datetime('now')
+						LIMIT 1
+					) AS lock_user_id
+				FROM cms_articles AS a
+				LEFT JOIN cms_drafts AS d ON d.article_id = a.id
+				WHERE a.id = ?
+				LIMIT 1
+			`).bind(articleId).first<{
+				version: number | null;
+				status: CmsArticleStatus;
+				lock_user_id: string | null;
+			}>();
+
+			if (!latest) {
+				return errorResponse("記事が見つかりません。", 404);
+			}
+
+			if (latest.lock_user_id && latest.lock_user_id !== user.id) {
+				return errorResponse(
+					"この記事は他のユーザーが編集中です。保存できません。",
+					409,
+				);
+			}
+
+			if (latest.status === "trash") {
+				return errorResponse("ゴミ箱内の記事は更新できません。", 409);
+			}
+
+			if (
+				latest.version !== null &&
+				latest.version !== expectedVersion
+			) {
+				return errorResponse(
+					"記事が他のユーザーによって更新されています。再読み込みしてください。",
+					409,
+				);
+			}
+
+			return errorResponse(
+				"記事の状態または編集ロックが更新されています。再確認してください。",
+				409,
+			);
+		}
+
+		return successResponse({
+			article_id: articleId,
+			version: expectedVersion + 1,
+			updated_by: user.id,
+			updated_at: timestamp,
+		});
+	},
+);
+
+/**
+ * DELETE /api/cms/articles/:id
+ *
+ * Move an article to trash.
+ * An active editing lock prevents deletion.
+ */
+export const onRequestDelete = withCmsApi(
+	{},
+	async ({ env, params }, user) => {
+		const articleId = getArticleId(params.id);
+
+		if (!articleId) {
+			return errorResponse("記事IDが指定されていません。", 400);
+		}
+
+		if (!isValidArticleId(articleId)) {
+			return errorResponse("記事IDが不正です。", 400);
+		}
+
+		const db = getCmsDatabase(env);
+
+		const article = await db.prepare(`
+			SELECT
+				id, type, slug, status, author_id,
+				created_at, updated_at, published_at, published_commit_sha
 			FROM cms_articles
 			WHERE id = ?
 			LIMIT 1
-		`).bind(articleId).first<{ status: CmsArticleStatus; lock_user_id: string | null }>();
+		`).bind(articleId).first<ArticleRow>();
 
-		if (!current) {
+		if (!article) {
 			return errorResponse("記事が見つかりません。", 404);
 		}
-		if (current.lock_user_id) {
-			return errorResponse("有効な編集ロックがあるためゴミ箱へ移動できません。", 409);
-		}
-		return errorResponse("記事の状態が更新されています。再読み込みしてください。", 409);
-	}
 
-	return successResponse({
-		article_id: articleId,
-		status: "trash",
-		expires_in_days: 30,
-	});
-});
+		if (!canManageArticleType(user, article.type)) {
+			return errorResponse("この記事をゴミ箱へ移動する権限がありません。", 403);
+		}
+
+		if (article.status === "trash") {
+			return errorResponse("記事は既にゴミ箱にあります。", 409);
+		}
+
+		const trashId = crypto.randomUUID();
+		const auditId = crypto.randomUUID();
+
+		const lock = await db.prepare(`
+			SELECT 1 AS active
+			FROM cms_edit_locks
+			WHERE article_id = ?
+				AND datetime(expires_at) > datetime('now')
+			LIMIT 1
+		`).bind(articleId).first<{ active: number }>();
+
+		if (lock) {
+			return errorResponse(
+				"有効な編集ロックがあるためゴミ箱へ移動できません。",
+				409,
+			);
+		}
+
+		const results = await db.batch<D1ExecResult>([
+			db.prepare(`
+				INSERT INTO cms_trash (
+					id, article_id, deleted_by, expires_at, previous_status
+				)
+				SELECT
+					?, id, ?, datetime('now', '+30 days'), status
+				FROM cms_articles
+				WHERE id = ?
+					AND status = ?
+					AND NOT EXISTS (
+						SELECT 1
+						FROM cms_edit_locks
+						WHERE cms_edit_locks.article_id = cms_articles.id
+							AND datetime(cms_edit_locks.expires_at) > datetime('now')
+					)
+			`).bind(
+				trashId,
+				user.id,
+				articleId,
+				article.status,
+			),
+			db.prepare(`
+				UPDATE cms_articles
+				SET status = 'trash', updated_at = datetime('now')
+				WHERE id = ?
+					AND status = ?
+					AND EXISTS (
+						SELECT 1
+						FROM cms_trash
+						WHERE id = ? AND article_id = ?
+					)
+			`).bind(
+				articleId,
+				article.status,
+				trashId,
+				articleId,
+			),
+			db.prepare(`
+				INSERT INTO cms_audit_logs (
+					id, actor_id, action, target_type, target_id, details_json
+				)
+				SELECT ?, ?, 'article.trashed', 'article', ?, ?
+				WHERE changes() = 1
+			`).bind(
+				auditId,
+				user.id,
+				articleId,
+				JSON.stringify({
+					previous_status: article.status,
+					trash_id: trashId,
+					retention_days: 30,
+				}),
+			),
+		]);
+
+		if (
+			(results[0]?.meta?.changes ?? 0) !== 1 ||
+			(results[1]?.meta?.changes ?? 0) !== 1
+		) {
+			const current = await db.prepare(`
+				SELECT
+					status,
+					(
+						SELECT user_id
+						FROM cms_edit_locks
+						WHERE article_id = cms_articles.id
+							AND datetime(expires_at) > datetime('now')
+						LIMIT 1
+					) AS lock_user_id
+				FROM cms_articles
+				WHERE id = ?
+				LIMIT 1
+			`).bind(articleId).first<{
+				status: CmsArticleStatus;
+				lock_user_id: string | null;
+			}>();
+
+			if (!current) {
+				return errorResponse("記事が見つかりません。", 404);
+			}
+
+			if (current.lock_user_id) {
+				return errorResponse(
+					"有効な編集ロックがあるためゴミ箱へ移動できません。",
+					409,
+				);
+			}
+
+			return errorResponse(
+				"記事の状態が更新されています。再読み込みしてください。",
+				409,
+			);
+		}
+
+		return successResponse({
+			article_id: articleId,
+			status: "trash",
+			expires_in_days: 30,
+		});
+	},
+);

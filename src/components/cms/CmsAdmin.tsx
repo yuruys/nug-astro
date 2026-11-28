@@ -94,6 +94,17 @@ interface ApiArticleList {
 	};
 }
 
+interface ArticleLockResponse {
+	locked: boolean;
+	lock_token?: string;
+	expires_in_seconds?: number;
+	owner?: {
+		id: string;
+		display_name: string;
+	} | null;
+	isMine?: boolean;
+}
+
 interface CmsAdminProps {
 	mode: ViewMode;
 	articleId?: string;
@@ -108,6 +119,7 @@ const articleTypes: { value: ArticleType; label: string; short: string; descript
 
 const emptyDocument: CmsBlock[] = [{ type: "paragraph" }];
 const supportedBlockTypes = new Set(Object.keys(defaultBlockSpecs));
+
 const freshForm = (type: ArticleType): FormValues => ({
 	type,
 	slug: "",
@@ -301,15 +313,26 @@ function StatusIndicator({ state }: { state: SaveState }) {
 	);
 }
 
-export default function CmsAdmin({ mode: requestedMode, articleId, initialType = "guide" }: CmsAdminProps) {
+export default function CmsAdmin({
+	mode: requestedMode,
+	articleId,
+	initialType = "guide",
+}: CmsAdminProps) {
 	const routeArticleId = articleId ||
 		(typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("id") ?? "" : "");
-	const queryType = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("type") : null;
+	const queryType = typeof window !== "undefined"
+		? new URLSearchParams(window.location.search).get("type")
+		: null;
+
 	const mode = requestedMode === "dashboard" &&
 		(queryType === "guide" || queryType === "news" || queryType === "wiki")
 		? "list"
 		: requestedMode;
-	const routeType = queryType === "news" || queryType === "wiki" ? queryType : initialType;
+
+	const routeType = queryType === "news" || queryType === "wiki"
+		? queryType
+		: initialType;
+
 	const [typeFilter, setTypeFilter] = useState<ArticleType>(routeType);
 	const [articles, setArticles] = useState<Article[]>([]);
 	const [listLoading, setListLoading] = useState(mode === "list");
@@ -317,7 +340,10 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 	const [role, setRole] = useState<CmsRole | null>(null);
 	const [roleLoading, setRoleLoading] = useState(true);
 	const [roleError, setRoleError] = useState("");
-	const [taxonomy, setTaxonomy] = useState<CmsTaxonomyOptions>({ categories: [], tags: [] });
+	const [taxonomy, setTaxonomy] = useState<CmsTaxonomyOptions>({
+		categories: [],
+		tags: [],
+	});
 	const [taxonomyLoading, setTaxonomyLoading] = useState(true);
 	const [taxonomyError, setTaxonomyError] = useState("");
 	const [tagSearch, setTagSearch] = useState("");
@@ -352,6 +378,11 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 	const [settingsOpen, setSettingsOpen] = useState(true);
 	const [sidebarOpen, setSidebarOpen] = useState(false);
 
+	// 編集ロック状態
+	const [lockReady, setLockReady] = useState(false);
+	const [lockRetryCount, setLockRetryCount] = useState(0);
+	const lockTokenRef = useRef<string | null>(null);
+
 	const formRef = useRef(form);
 	const contentRef = useRef(content);
 	const baselineRef = useRef("");
@@ -359,8 +390,14 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 	const savingRef = useRef(false);
 	const readyRef = useRef(false);
 	const activeIdRef = useRef(activeArticleId);
+
 	const createMode = mode === "new" && !activeArticleId;
-	const availableTypes = role === "admin" ? articleTypes : role === "editor" ? articleTypes.filter((item) => item.value === "wiki") : [];
+	const availableTypes = role === "admin"
+		? articleTypes
+		: role === "editor"
+			? articleTypes.filter((item) => item.value === "wiki")
+			: [];
+
 	const isSearching = searchInput.trim() !== searchQuery;
 
 	const changeSaveState = (next: SaveState) => {
@@ -371,35 +408,63 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 	const refreshDirtyState = () => {
 		const hasChanges = baselineRef.current !== "" &&
 			snapshot(formRef.current, contentRef.current) !== baselineRef.current;
+
 		setDirty(hasChanges);
-		if (saveStateRef.current !== "conflict" && saveStateRef.current !== "locked" &&
-			saveStateRef.current !== "saving" && saveStateRef.current !== "loading" &&
-			!(saveStateRef.current === "new" && !hasChanges)) {
+
+		if (
+			saveStateRef.current !== "conflict" &&
+			saveStateRef.current !== "locked" &&
+			saveStateRef.current !== "saving" &&
+			saveStateRef.current !== "loading" &&
+			!(saveStateRef.current === "new" && !hasChanges)
+		) {
 			changeSaveState(hasChanges ? "dirty" : "saved");
 		}
+
 		return hasChanges;
 	};
 
 	const fetchArticle = async (id: string): Promise<ArticleDetail> => {
-		const data = await requestApi<ArticleDetail>(`/api/cms/articles/${encodeURIComponent(id)}`);
-		if (!isRecord(data.article) || !isRecord(data.draft) || !Array.isArray(data.draft.content_json)) {
+		const data = await requestApi<ArticleDetail>(
+			`/api/cms/articles/${encodeURIComponent(id)}`,
+		);
+
+		if (
+			!isRecord(data.article) ||
+			!isRecord(data.draft) ||
+			!Array.isArray(data.draft.content_json)
+		) {
 			throw new Error("記事詳細の応答形式が不正です。");
 		}
+
 		const loadedDocument = getInitialDocument(data.draft.content_json);
+
 		return {
 			article: data.article as Article,
-			draft: { ...data.draft, content_json: loadedDocument } as Draft,
+			draft: {
+				...data.draft,
+				content_json: loadedDocument,
+			} as Draft,
 		};
 	};
 
 	const loadTaxonomy = async (signal: AbortSignal) => {
 		setTaxonomyLoading(true);
 		setTaxonomyError("");
+
 		try {
-			const result = await requestApi<CmsTaxonomyOptions>("/api/cms/taxonomy", { signal });
-			if (!Array.isArray(result.categories) || !Array.isArray(result.tags)) {
+			const result = await requestApi<CmsTaxonomyOptions>(
+				"/api/cms/taxonomy",
+				{ signal },
+			);
+
+			if (
+				!Array.isArray(result.categories) ||
+				!Array.isArray(result.tags)
+			) {
 				throw new Error("カテゴリー・タグ一覧の応答形式が不正です。");
 			}
+
 			setTaxonomy(result);
 		} catch (error) {
 			if (signal.aborted) return;
@@ -409,12 +474,150 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 		}
 	};
 
+	// 編集ロック解除
+	const releaseArticleLock = async (
+		id: string,
+		token: string,
+	) => {
+		try {
+			await requestApi<{ locked: boolean }>(
+				`/api/cms/articles/${encodeURIComponent(id)}/lock`,
+				{
+					method: "DELETE",
+					body: JSON.stringify({ lock_token: token }),
+				},
+			);
+		} catch (error) {
+			console.warn("編集ロックの解除に失敗しました。", error);
+		}
+	};
+
+	// 編集ロックの取得・延長・解除
 	useEffect(() => {
+		if (
+			(mode !== "edit" && mode !== "new") ||
+			!activeArticleId ||
+			!loaded ||
+			roleLoading ||
+			(role !== "admin" && role !== "editor")
+		) {
+			return;
+		}
+
+		const id = activeArticleId;
+		let cancelled = false;
+		let heartbeatTimer: number | null = null;
+		let heartbeatInFlight = false;
+		let acquiredToken: string | null = null;
+
+		setLockReady(false);
+		lockTokenRef.current = null;
+
+		const acquireLock = async () => {
+			try {
+				const result = await requestApi<ArticleLockResponse>(
+					`/api/cms/articles/${encodeURIComponent(id)}/lock`,
+					{ method: "POST" },
+				);
+
+				if (
+					typeof result.lock_token !== "string" ||
+					!/^[a-f0-9]{64}$/i.test(result.lock_token)
+				) {
+					throw new Error("編集ロックの取得応答が不正です。");
+				}
+
+				if (cancelled) {
+					await releaseArticleLock(id, result.lock_token);
+					return;
+				}
+
+				acquiredToken = result.lock_token;
+				lockTokenRef.current = result.lock_token;
+				setLockReady(true);
+
+				const heartbeat = async () => {
+					if (
+						cancelled ||
+						heartbeatInFlight ||
+						!acquiredToken ||
+						lockTokenRef.current !== acquiredToken
+					) {
+						return;
+					}
+
+					heartbeatInFlight = true;
+
+					try {
+						await requestApi<ArticleLockResponse>(
+							`/api/cms/articles/${encodeURIComponent(id)}/lock`,
+							{
+								method: "PUT",
+								body: JSON.stringify({
+									lock_token: acquiredToken,
+								}),
+							},
+						);
+					} catch (error) {
+						if (cancelled) return;
+
+						lockTokenRef.current = null;
+						setLockReady(false);
+						setSaveError(
+							`編集ロックを維持できなくなりました。ロックを再取得してください。${getErrorMessage(error)}`,
+						);
+						changeSaveState("locked");
+					} finally {
+						heartbeatInFlight = false;
+					}
+				};
+
+				heartbeatTimer = window.setInterval(() => {
+					void heartbeat();
+				}, 60 * 1000);
+			} catch (error) {
+				if (cancelled) return;
+
+				lockTokenRef.current = null;
+				setLockReady(false);
+				setSaveError(getErrorMessage(error));
+				changeSaveState("locked");
+			}
+		};
+
+		void acquireLock();
+
+		return () => {
+			cancelled = true;
+
+			if (heartbeatTimer !== null) {
+				window.clearInterval(heartbeatTimer);
+			}
+
+			if (acquiredToken) {
+				if (lockTokenRef.current === acquiredToken) {
+					lockTokenRef.current = null;
+				}
+				void releaseArticleLock(id, acquiredToken);
+			}
+		};
+	}, [
+		mode,
+		activeArticleId,
+		loaded,
+		role,
+		roleLoading,
+		lockRetryCount,
+	]);
+		useEffect(() => {
 		const controller = new AbortController();
+
 		fetchCmsRole(controller.signal).then((currentRole) => {
 			setRole(currentRole);
+
 			if (currentRole === "editor") {
 				setTypeFilter("wiki");
+
 				if (mode === "new") {
 					const wikiForm = freshForm("wiki");
 					formRef.current = wikiForm;
@@ -427,13 +630,22 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 		}).finally(() => {
 			if (!controller.signal.aborted) setRoleLoading(false);
 		});
+
 		return () => controller.abort();
 	}, [mode]);
 
 	useEffect(() => {
-		if ((mode !== "new" && mode !== "edit") || roleLoading || (role !== "admin" && role !== "editor")) return;
+		if (
+			(mode !== "new" && mode !== "edit") ||
+			roleLoading ||
+			(role !== "admin" && role !== "editor")
+		) {
+			return;
+		}
+
 		const controller = new AbortController();
 		void loadTaxonomy(controller.signal);
+
 		return () => controller.abort();
 	}, [mode, role, roleLoading]);
 
@@ -452,15 +664,26 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 			setSearchQuery(searchInput.trim());
 			setListPage(1);
 		}, 300);
+
 		return () => window.clearTimeout(timeout);
 	}, [searchInput]);
 
 	useEffect(() => {
-		if (mode !== "list" || roleLoading || (role !== "admin" && role !== "editor")) return;
+		if (
+			mode !== "list" ||
+			roleLoading ||
+			(role !== "admin" && role !== "editor")
+		) {
+			return;
+		}
+
 		const controller = new AbortController();
+
 		setListLoading(true);
 		setListError("");
+
 		const [sortField, sortOrder] = sort.split(":");
+
 		const params = new URLSearchParams({
 			type: role === "editor" ? "wiki" : typeFilter,
 			page: String(listPage),
@@ -468,30 +691,59 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 			sort: sortField,
 			order: sortOrder,
 		});
+
 		if (statusFilter) params.set("status", statusFilter);
 		if (searchQuery) params.set("q", searchQuery);
-		requestApi<ApiArticleList>(`/api/cms/articles?${params.toString()}`, { signal: controller.signal }).then((data) => {
+
+		requestApi<ApiArticleList>(
+			`/api/cms/articles?${params.toString()}`,
+			{ signal: controller.signal },
+		).then((data) => {
 			setArticles(data.articles);
 			setPagination(data.pagination);
 			setListLoading(false);
 		}).catch((error: unknown) => {
 			if (controller.signal.aborted) return;
+
 			setListError(getErrorMessage(error));
 			setListLoading(false);
 		});
+
 		return () => controller.abort();
-	}, [mode, role, roleLoading, typeFilter, statusFilter, searchQuery, sort, listPage, reloadCount]);
+	}, [
+		mode,
+		role,
+		roleLoading,
+		typeFilter,
+		statusFilter,
+		searchQuery,
+		sort,
+		listPage,
+		reloadCount,
+	]);
 
 	useEffect(() => {
-		if (mode !== "edit" || !routeArticleId || roleLoading || role === "user" || roleError) return;
+		if (
+			mode !== "edit" ||
+			!routeArticleId ||
+			roleLoading ||
+			role === "user" ||
+			roleError
+		) {
+			return;
+		}
+
 		let cancelled = false;
+
 		setLoaded(false);
 		setEditorReady(false);
 		readyRef.current = false;
 		setLoadingError("");
 		changeSaveState("loading");
+
 		fetchArticle(routeArticleId).then((data) => {
 			if (cancelled) return;
+
 			const loadedForm: FormValues = {
 				type: data.article.type,
 				slug: data.article.slug,
@@ -503,23 +755,29 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 				seoTitle: data.draft.seo_title ?? "",
 				seoDescription: data.draft.seo_description ?? "",
 			};
+
 			setArticle(data.article);
 			setTypeFilter(data.article.type);
+
 			formRef.current = loadedForm;
 			contentRef.current = data.draft.content_json;
+
 			setForm(loadedForm);
 			setContent(data.draft.content_json);
 			setVersion(data.draft.version);
 			setLoaded(true);
 			setDirty(false);
 			setSaveError("");
+
 			changeSaveState("saved");
 		}).catch((error: unknown) => {
 			if (cancelled) return;
+
 			setLoadingError(getErrorMessage(error));
 			setLoaded(false);
 			changeSaveState("failed");
 		});
+
 		return () => {
 			cancelled = true;
 		};
@@ -527,54 +785,110 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 
 	useEffect(() => {
 		if (!dirty) return;
+
 		const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
 			event.preventDefault();
 		};
+
 		window.addEventListener("beforeunload", warnBeforeLeaving);
-		return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+
+		return () => {
+			window.removeEventListener("beforeunload", warnBeforeLeaving);
+		};
 	}, [dirty]);
 
-	const updateForm = (key: Exclude<keyof FormValues, "tags">, value: string) => {
-		const next = { ...formRef.current, [key]: value };
-		if (key === "type" && value !== formRef.current.type) next.categoryId = "";
+	const updateForm = (
+		key: Exclude<keyof FormValues, "tags">,
+		value: string,
+	) => {
+		const next = {
+			...formRef.current,
+			[key]: value,
+		};
+
+		if (key === "type" && value !== formRef.current.type) {
+			next.categoryId = "";
+		}
+
 		formRef.current = next;
 		setForm(next);
-		if (key === "type") setTypeFilter(value as ArticleType);
-		if (readyRef.current) refreshDirtyState();
+
+		if (key === "type") {
+			setTypeFilter(value as ArticleType);
+		}
+
+		if (readyRef.current) {
+			refreshDirtyState();
+		}
 	};
 
 	const updateTags = (tags: string[]) => {
-		const next = { ...formRef.current, tags };
+		const next = {
+			...formRef.current,
+			tags,
+		};
+
 		formRef.current = next;
 		setForm(next);
-		if (readyRef.current) refreshDirtyState();
+
+		if (readyRef.current) {
+			refreshDirtyState();
+		}
 	};
 
 	const handleEditorChange = (nextContent: CmsBlock[]) => {
 		contentRef.current = nextContent;
 		setContent(nextContent);
-		if (readyRef.current) refreshDirtyState();
+
+		if (readyRef.current) {
+			refreshDirtyState();
+		}
 	};
 
 	const handleEditorReady = (document: CmsBlock[]) => {
 		contentRef.current = document;
 		setContent(document);
+
 		baselineRef.current = snapshot(formRef.current, document);
+
 		readyRef.current = true;
 		setEditorReady(true);
 		setDirty(false);
-		if (saveStateRef.current === "loading") changeSaveState("saved");
+
+		if (saveStateRef.current === "loading") {
+			changeSaveState("saved");
+		}
 	};
 
 	const saveArticle = async () => {
-		if (savingRef.current || !editorReady || saveStateRef.current === "conflict") return;
+		if (
+			savingRef.current ||
+			!editorReady ||
+			saveStateRef.current === "conflict"
+		) {
+			return;
+		}
+
+		const currentId = activeIdRef.current;
 		const currentForm = formRef.current;
 		const currentContent = contentRef.current;
-		if (!activeIdRef.current && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(currentForm.slug)) {
+
+		// 既存記事の保存には有効な編集ロックが必要
+		if (currentId && (!lockReady || !lockTokenRef.current)) {
+			setSaveError("編集ロックを取得できていません。ロックを取得してから保存してください。");
+			changeSaveState("locked");
+			return;
+		}
+
+		if (
+			!currentId &&
+			!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(currentForm.slug)
+		) {
 			setSaveError("スラッグは半角英小文字・数字・ハイフンで入力してください。");
 			changeSaveState("failed");
 			return;
 		}
+
 		if (currentForm.slug.length > 120) {
 			setSaveError("スラッグは120文字以内で入力してください。");
 			changeSaveState("failed");
@@ -582,20 +896,25 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 		}
 
 		const tags = currentForm.tags;
+
 		if (tags.length > 10) {
 			setSaveError("タグは1記事につき10個まで選択できます。");
 			changeSaveState("failed");
 			return;
 		}
+
 		if (tags.some((tag) => tag.length > 100)) {
 			setSaveError("タグIDまたは既存タグ値が不正です。");
 			changeSaveState("failed");
 			return;
 		}
+
 		const tagValue = tags;
-		const body = activeIdRef.current
+
+		const body = currentId
 			? {
 				version,
+				lock_token: lockTokenRef.current,
 				content_json: currentContent,
 				title: currentForm.title,
 				description: currentForm.description,
@@ -617,6 +936,7 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 				seo_title: currentForm.seoTitle.trim() || null,
 				seo_description: currentForm.seoDescription.trim() || null,
 			};
+
 		const requestSnapshot = snapshot({
 			...currentForm,
 			slug: currentForm.slug.trim(),
@@ -630,45 +950,93 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 		setSaving(true);
 		setSaveError("");
 		changeSaveState("saving");
+
 		try {
-			if (activeIdRef.current) {
+			if (currentId) {
 				const result = await requestApi<{ version: number }>(
-					`/api/cms/articles/${encodeURIComponent(activeIdRef.current)}`,
-					{ method: "PUT", body: JSON.stringify(body) },
+					`/api/cms/articles/${encodeURIComponent(currentId)}`,
+					{
+						method: "PUT",
+						body: JSON.stringify(body),
+					},
 				);
+
 				if (!Number.isSafeInteger(result.version)) {
 					throw new Error("保存応答のversionが不正です。");
 				}
+
 				setVersion(result.version);
 				baselineRef.current = requestSnapshot;
-				changeSaveState(refreshDirtyState() ? "dirty" : "saved");
+
+				changeSaveState(
+					refreshDirtyState() ? "dirty" : "saved",
+				);
+
 				setSaveError("");
 			} else {
-				const result = await requestApi<{ article: Article; draft: { version: number } }>(
+				const result = await requestApi<{
+					article: Article;
+					draft: { version: number };
+				}>(
 					"/api/cms/articles",
-					{ method: "POST", body: JSON.stringify(body) },
+					{
+						method: "POST",
+						body: JSON.stringify(body),
+					},
 				);
-				if (!result.article?.id || !Number.isSafeInteger(result.draft?.version)) {
+
+				if (
+					!result.article?.id ||
+					!Number.isSafeInteger(result.draft?.version)
+				) {
 					throw new Error("作成応答に記事IDまたはversionがありません。");
 				}
+
 				const createdId = result.article.id;
+
 				activeIdRef.current = createdId;
 				setActiveArticleId(createdId);
 				setArticle(result.article);
 				setVersion(result.draft.version);
-				formRef.current = { ...formRef.current, slug: currentForm.slug.trim() };
+
+				formRef.current = {
+					...formRef.current,
+					slug: currentForm.slug.trim(),
+				};
+
 				setForm(formRef.current);
 				baselineRef.current = requestSnapshot;
-				window.history.replaceState({}, "", `/admin/cms/edit/?id=${encodeURIComponent(createdId)}`);
-				changeSaveState(refreshDirtyState() ? "dirty" : "saved");
+
+				window.history.replaceState(
+					{},
+					"",
+					`/admin/cms/edit/?id=${encodeURIComponent(createdId)}`,
+				);
+
+				changeSaveState(
+					refreshDirtyState() ? "dirty" : "saved",
+				);
+
 				setSaveError("");
 			}
 		} catch (error) {
 			const message = getErrorMessage(error);
+
 			setSaveError(message);
-			if (error instanceof ApiError && error.status === 409 && activeIdRef.current) {
+
+			if (error instanceof ApiError && error.status === 409 && currentId) {
 				const rawMessage = error.message;
-				changeSaveState(rawMessage.includes("編集ロック") ? "locked" : "conflict");
+
+				if (
+					rawMessage.includes("編集ロック") ||
+					rawMessage.includes("他のユーザーが編集中")
+				) {
+					lockTokenRef.current = null;
+					setLockReady(false);
+					changeSaveState("locked");
+				} else {
+					changeSaveState("conflict");
+				}
 			} else {
 				changeSaveState("failed");
 			}
@@ -685,22 +1053,35 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 			metadata: formRef.current,
 			content_json: contentRef.current,
 		};
-		const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], {
-			type: "application/json",
-		}));
+
+		const url = URL.createObjectURL(
+			new Blob(
+				[JSON.stringify(payload, null, 2)],
+				{ type: "application/json" },
+			),
+		);
+
 		const link = document.createElement("a");
 		link.href = url;
 		link.download = `yuruport-cms-draft-${formRef.current.slug || "unsaved"}.json`;
 		link.click();
+
 		window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 	};
 
 	const reloadLatest = async () => {
-		if (!activeIdRef.current || !window.confirm("現在の編集内容を置き換えて、サーバーの最新記事を読み込みます。先に編集内容をダウンロードしましたか？")) {
+		if (
+			!activeIdRef.current ||
+			!window.confirm(
+				"現在の編集内容を置き換えて、サーバーの最新記事を読み込みます。先に編集内容をダウンロードしましたか？",
+			)
+		) {
 			return;
 		}
+
 		try {
 			const latest = await fetchArticle(activeIdRef.current);
+
 			const latestForm: FormValues = {
 				type: latest.article.type,
 				slug: latest.article.slug,
@@ -712,48 +1093,101 @@ export default function CmsAdmin({ mode: requestedMode, articleId, initialType =
 				seoTitle: latest.draft.seo_title ?? "",
 				seoDescription: latest.draft.seo_description ?? "",
 			};
+
 			readyRef.current = false;
 			setEditorReady(false);
+
 			formRef.current = latestForm;
 			contentRef.current = latest.draft.content_json;
+
 			setForm(latestForm);
 			setContent(latest.draft.content_json);
 			setArticle(latest.article);
 			setVersion(latest.draft.version);
 			setEditorKey((key) => key + 1);
+
 			setSaveError("");
 			setDirty(false);
 			changeSaveState("loading");
 		} catch (error) {
-			setSaveError(`最新記事を読み込めませんでした。現在の入力は保持されています。${getErrorMessage(error)}`);
+			setSaveError(
+				`最新記事を読み込めませんでした。現在の入力は保持されています。${getErrorMessage(error)}`,
+			);
 		}
 	};
 
+	// ロックを再取得する
+	const retryArticleLock = () => {
+		if (!activeIdRef.current) return;
+
+		setSaveError("");
+		lockTokenRef.current = null;
+		setLockReady(false);
+		changeSaveState("loading");
+		setLockRetryCount((count) => count + 1);
+	};
+
 	const currentType = article?.type ?? form.type;
-	const editorTypeInfo = articleTypes.find((item) => item.value === currentType) ?? articleTypes[0];
+
+	const editorTypeInfo =
+		articleTypes.find((item) => item.value === currentType) ??
+		articleTypes[0];
+
 	const currentCategories = taxonomy.categories
-		.filter((category) => category.type === currentType && !category.deletedAt)
-		.sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name, "ja"));
-	const rootCategories = currentCategories.filter((category) => category.parentId === null);
+		.filter((category) =>
+			category.type === currentType && !category.deletedAt,
+		)
+		.sort((left, right) =>
+			left.sortOrder - right.sortOrder ||
+			left.name.localeCompare(right.name, "ja"),
+		);
+
+	const rootCategories = currentCategories.filter(
+		(category) => category.parentId === null,
+	);
+
 	const categoryOptions = rootCategories.flatMap((parent) => [
 		{ id: parent.id, label: parent.name },
 		...currentCategories
 			.filter((category) => category.parentId === parent.id)
-			.map((category) => ({ id: category.id, label: `　└ ${category.name}` })),
+			.map((category) => ({
+				id: category.id,
+				label: `　└ ${category.name}`,
+			})),
 	]);
-	const selectedCategory = taxonomy.categories.find((category) => category.id === form.categoryId);
+
+	const selectedCategory = taxonomy.categories.find(
+		(category) => category.id === form.categoryId,
+	);
+
 	const selectedTagNames = form.tags.map((id) => ({
 		id,
 		name: taxonomy.tags.find((tag) => tag.id === id)?.name ?? id,
 		deleted: taxonomy.tags.find((tag) => tag.id === id)?.deletedAt !== undefined,
 		registered: taxonomy.tags.some((tag) => tag.id === id),
 	}));
+
 	const visibleTags = taxonomy.tags
-		.filter((tag) => !tag.deletedAt &&
-			(!tagSearch.trim() || `${tag.name} ${tag.slug}`.toLocaleLowerCase("ja-JP").includes(tagSearch.trim().toLocaleLowerCase("ja-JP"))))
+		.filter((tag) =>
+			!tag.deletedAt &&
+			(
+				!tagSearch.trim() ||
+				`${tag.name} ${tag.slug}`
+					.toLocaleLowerCase("ja-JP")
+					.includes(tagSearch.trim().toLocaleLowerCase("ja-JP"))
+			),
+		)
 		.sort((left, right) => left.name.localeCompare(right.name, "ja"));
-	const canSave = editorReady && !saving && !taxonomyLoading && !taxonomyError &&
-		saveState !== "conflict" && saveState !== "loading";
+
+	const canSave =
+		editorReady &&
+		!saving &&
+		!taxonomyLoading &&
+		!taxonomyError &&
+		saveState !== "conflict" &&
+		saveState !== "locked" &&
+		saveState !== "loading" &&
+		(!activeArticleId || lockReady);
 
 	if (mode === "dashboard") {
 		return (
