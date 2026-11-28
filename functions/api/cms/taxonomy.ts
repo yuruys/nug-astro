@@ -126,7 +126,7 @@ function countUsage(taxonomy: CmsTaxonomy, usage: TaxonomyUsage) {
 			...category,
 			articleCount: usage.categories.get(category.id) ?? 0,
 			childCount: taxonomy.categories.filter(
-				(entry) => entry.parentId === category.id,
+				(entry) => entry.parentId === category.id && !entry.deletedAt,
 			).length,
 		})),
 		tags: taxonomy.tags.map((tag) => {
@@ -287,7 +287,8 @@ function validateCategoryParent(
 	if (
 		categoryId &&
 		categories.some(
-			(category) => category.parentId === categoryId,
+			(category) =>
+				category.parentId === categoryId && !category.deletedAt,
 		)
 	) {
 		return "子カテゴリーを持つ親カテゴリーは子カテゴリーに変更できません。";
@@ -903,9 +904,10 @@ export const onRequestDelete = withCmsApi(
 					);
 				}
 
-				if (
+									if (
 					taxonomy.categories.some(
-						(entry) => entry.parentId === category.id,
+						(entry) =>
+							entry.parentId === category.id && !entry.deletedAt,
 					)
 				) {
 					return errorResponse(
