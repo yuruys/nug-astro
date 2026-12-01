@@ -17,6 +17,14 @@ interface LockRow {
     expires_at: string;
 }
 
+interface LockExtensionDiagnostics {
+    lock_row_exists: number;
+    user_id_matches: number;
+    token_hash_matches: number;
+    lock_unexpired: number;
+    article_editable: number;
+}
+
 interface ArticleRow {
     id: string;
     type: "guide" | "news" | "wiki";
@@ -431,6 +439,65 @@ export const onRequestPut = withCmsApi(
             .run();
 
         if ((result.meta?.changes ?? 0) !== 1) {
+            try {
+                const diagnostics = await db.prepare(`
+                    SELECT
+                        EXISTS (
+                            SELECT 1
+                            FROM cms_edit_locks
+                            WHERE article_id = ?
+                        ) AS lock_row_exists,
+                        EXISTS (
+                            SELECT 1
+                            FROM cms_edit_locks
+                            WHERE article_id = ?
+                                AND user_id = ?
+                        ) AS user_id_matches,
+                        EXISTS (
+                            SELECT 1
+                            FROM cms_edit_locks
+                            WHERE article_id = ?
+                                AND token_hash = ?
+                        ) AS token_hash_matches,
+                        EXISTS (
+                            SELECT 1
+                            FROM cms_edit_locks
+                            WHERE article_id = ?
+                                AND datetime(expires_at) > datetime('now')
+                        ) AS lock_unexpired,
+                        EXISTS (
+                            SELECT 1
+                            FROM cms_articles
+                            WHERE id = ?
+                                AND status IN ('draft', 'published')
+                        ) AS article_editable
+                `)
+                    .bind(
+                        articleId,
+                        articleId,
+                        user.id,
+                        articleId,
+                        tokenHash,
+                        articleId,
+                        articleId,
+                    )
+                    .first<LockExtensionDiagnostics>();
+
+                if (!diagnostics) {
+                    throw new Error("Lock diagnostics query returned no result.");
+                }
+
+                console.warn("[CMS lock] extension rejected", {
+                    lockRowExists: diagnostics.lock_row_exists === 1,
+                    userIdMatches: diagnostics.user_id_matches === 1,
+                    tokenHashMatches: diagnostics.token_hash_matches === 1,
+                    lockUnexpired: diagnostics.lock_unexpired === 1,
+                    articleEditable: diagnostics.article_editable === 1,
+                });
+            } catch {
+                console.error("[CMS lock] extension diagnostics unavailable");
+            }
+
             return errorResponse(
                 "ロックを延長できませんでした。ロックが失効している可能性があります。",
                 409,

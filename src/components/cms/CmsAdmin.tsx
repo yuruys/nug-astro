@@ -142,7 +142,17 @@ class ApiError extends Error {
 	}
 }
 
-async function requestApi<T>(url: string, init?: RequestInit): Promise<T> {
+interface ApiResponseSummary {
+	status: number;
+	success: boolean;
+	error?: string;
+}
+
+async function requestApi<T>(
+	url: string,
+	init?: RequestInit,
+	onResponse?: (summary: ApiResponseSummary) => void,
+): Promise<T> {
 	const response = await fetch(url, {
 		...init,
 		credentials: "same-origin",
@@ -156,11 +166,15 @@ async function requestApi<T>(url: string, init?: RequestInit): Promise<T> {
 	try {
 		payload = await response.json();
 	} catch {
-		throw new ApiError(response.status, "サーバーから正しいJSON応答を受け取れませんでした。");
+		const message = "サーバーから正しいJSON応答を受け取れませんでした。";
+		onResponse?.({ status: response.status, success: false, error: message });
+		throw new ApiError(response.status, message);
 	}
 
 	if (!isRecord(payload)) {
-		throw new ApiError(response.status, "サーバー応答の形式が不正です。");
+		const message = "サーバー応答の形式が不正です。";
+		onResponse?.({ status: response.status, success: false, error: message });
+		throw new ApiError(response.status, message);
 	}
 
 	if (!response.ok || payload.success !== true) {
@@ -168,14 +182,64 @@ async function requestApi<T>(url: string, init?: RequestInit): Promise<T> {
 		const message = error && typeof error.message === "string"
 			? error.message
 			: response.statusText || "リクエストに失敗しました。";
+		onResponse?.({ status: response.status, success: false, error: message });
 		throw new ApiError(response.status, message);
 	}
 
 	if (!isRecord(payload.data)) {
-		throw new ApiError(response.status, "サーバー応答にデータがありません。");
+		const message = "サーバー応答にデータがありません。";
+		onResponse?.({ status: response.status, success: false, error: message });
+		throw new ApiError(response.status, message);
 	}
 
+	onResponse?.({ status: response.status, success: true });
 	return payload.data as T;
+}
+
+async function requestLockApi<T>(
+	articleId: string,
+	action: "acquire" | "extend",
+	init: RequestInit,
+): Promise<T> {
+	const url = `/api/cms/articles/${encodeURIComponent(articleId)}/lock`;
+	const sentAt = new Date().toISOString();
+	const startedAt = performance.now();
+	let responseLogged = false;
+
+	console.info("[CMS lock] request sent", { action, articleId, sentAt });
+
+	try {
+		return await requestApi<T>(url, init, (summary) => {
+			responseLogged = true;
+			const details = {
+				action,
+				articleId,
+				sentAt,
+				receivedAt: new Date().toISOString(),
+				durationMs: Math.round(performance.now() - startedAt),
+				...summary,
+			};
+
+			if (summary.success) {
+				console.info("[CMS lock] request succeeded", details);
+			} else {
+				console.warn("[CMS lock] request failed", details);
+			}
+		});
+	} catch (error) {
+		if (!responseLogged) {
+			console.warn("[CMS lock] request failed", {
+				action,
+				articleId,
+				sentAt,
+				failedAt: new Date().toISOString(),
+				durationMs: Math.round(performance.now() - startedAt),
+				status: error instanceof ApiError ? error.status : null,
+				error: getErrorMessage(error),
+			});
+		}
+		throw error;
+	}
 }
 
 function getErrorMessage(error: unknown): string {
@@ -382,6 +446,12 @@ export default function CmsAdmin({
 	const [lockReady, setLockReady] = useState(false);
 	const [lockRetryCount, setLockRetryCount] = useState(0);
 	const lockTokenRef = useRef<string | null>(null);
+	const lockAcquisitionsRef = useRef(new Map<string, {
+		promise: Promise<string>;
+		claimed: boolean;
+		orphanReleaseStarted: boolean;
+	}>());
+	const lockEffectRef = useRef<{ id: string; token: string | null } | null>(null);
 
 	const formRef = useRef(form);
 	const contentRef = useRef(content);
@@ -505,21 +575,22 @@ export default function CmsAdmin({
 		}
 
 		const id = activeArticleId;
+		const effectState = { id, token: null as string | null };
 		let cancelled = false;
 		let heartbeatTimer: number | null = null;
 		let heartbeatInFlight = false;
-		let acquiredToken: string | null = null;
+		lockEffectRef.current = effectState;
 
 		setLockReady(false);
 		lockTokenRef.current = null;
 
-		const acquireLock = async () => {
-			try {
-				const result = await requestApi<ArticleLockResponse>(
-					`/api/cms/articles/${encodeURIComponent(id)}/lock`,
-					{ method: "POST" },
-				);
-
+		let acquisition = lockAcquisitionsRef.current.get(id);
+		if (!acquisition) {
+			const promise = requestLockApi<ArticleLockResponse>(
+				id,
+				"acquire",
+				{ method: "POST" },
+			).then((result) => {
 				if (
 					typeof result.lock_token !== "string" ||
 					!/^[a-f0-9]{64}$/i.test(result.lock_token)
@@ -527,21 +598,53 @@ export default function CmsAdmin({
 					throw new Error("編集ロックの取得応答が不正です。");
 				}
 
-				if (cancelled) {
-					await releaseArticleLock(id, result.lock_token);
+				return result.lock_token;
+			});
+			acquisition = {
+				promise,
+				claimed: false,
+				orphanReleaseStarted: false,
+			};
+			lockAcquisitionsRef.current.set(id, acquisition);
+
+			const pendingAcquisition = acquisition;
+			const clearAcquisition = () => {
+				if (lockAcquisitionsRef.current.get(id) === pendingAcquisition) {
+					lockAcquisitionsRef.current.delete(id);
+				}
+			};
+			void promise.then(clearAcquisition, clearAcquisition);
+		}
+
+		const isCurrentEffect = () =>
+			!cancelled && lockEffectRef.current === effectState;
+
+		const acquireLock = async () => {
+			try {
+				const token = await acquisition.promise;
+
+				if (!isCurrentEffect()) {
+					if (
+						!acquisition.claimed &&
+						lockEffectRef.current?.id !== id &&
+						!acquisition.orphanReleaseStarted
+					) {
+						acquisition.orphanReleaseStarted = true;
+						await releaseArticleLock(id, token);
+					}
 					return;
 				}
 
-				acquiredToken = result.lock_token;
-				lockTokenRef.current = result.lock_token;
+				acquisition.claimed = true;
+				effectState.token = token;
+				lockTokenRef.current = token;
 				setLockReady(true);
 
 				const heartbeat = async () => {
 					if (
-						cancelled ||
+						!isCurrentEffect() ||
 						heartbeatInFlight ||
-						!acquiredToken ||
-						lockTokenRef.current !== acquiredToken
+						lockTokenRef.current !== token
 					) {
 						return;
 					}
@@ -549,17 +652,23 @@ export default function CmsAdmin({
 					heartbeatInFlight = true;
 
 					try {
-						await requestApi<ArticleLockResponse>(
-							`/api/cms/articles/${encodeURIComponent(id)}/lock`,
+						await requestLockApi<ArticleLockResponse>(
+							id,
+							"extend",
 							{
 								method: "PUT",
 								body: JSON.stringify({
-									lock_token: acquiredToken,
+									lock_token: token,
 								}),
 							},
 						);
 					} catch (error) {
-						if (cancelled) return;
+						if (
+							!isCurrentEffect() ||
+							lockTokenRef.current !== token
+						) {
+							return;
+						}
 
 						lockTokenRef.current = null;
 						setLockReady(false);
@@ -576,7 +685,7 @@ export default function CmsAdmin({
 					void heartbeat();
 				}, 60 * 1000);
 			} catch (error) {
-				if (cancelled) return;
+				if (!isCurrentEffect()) return;
 
 				lockTokenRef.current = null;
 				setLockReady(false);
@@ -594,11 +703,15 @@ export default function CmsAdmin({
 				window.clearInterval(heartbeatTimer);
 			}
 
-			if (acquiredToken) {
-				if (lockTokenRef.current === acquiredToken) {
+			if (lockEffectRef.current === effectState) {
+				lockEffectRef.current = null;
+			}
+
+			if (effectState.token) {
+				if (lockTokenRef.current === effectState.token) {
 					lockTokenRef.current = null;
 				}
-				void releaseArticleLock(id, acquiredToken);
+				void releaseArticleLock(id, effectState.token);
 			}
 		};
 	}, [
@@ -1609,6 +1722,9 @@ export default function CmsAdmin({
 							<span>{saveError}</span>
 							{(saveState === "conflict" || saveState === "locked") && (
 								<div className="cms-alert-actions">
+									{saveState === "locked" && (
+										<button type="button" className="cms-secondary-button" onClick={retryArticleLock}>編集ロックを再取得</button>
+									)}
 									<button type="button" className="cms-inline-button" onClick={downloadCurrentDraft}>現在の編集をJSONで保存</button>
 									<button type="button" className="cms-inline-button" onClick={reloadLatest}>最新記事を読み込む</button>
 								</div>
