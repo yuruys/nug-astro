@@ -254,24 +254,54 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 		body.type,
 		categoryId,
 		tags,
-		null,
-		[],
 	);
 	if (taxonomyError) return taxonomyError;
 
 	try {
-		await db.batch([
+		const results = await db.batch([
 			db.prepare(`
 				INSERT INTO cms_articles (id, type, slug, status, author_id)
-				VALUES (?, ?, ?, 'draft', ?)
-			`).bind(articleId, body.type, body.slug, user.id),
+				SELECT ?, ?, ?, 'draft', ?
+				WHERE (
+					? IS NULL
+					OR EXISTS (
+						SELECT 1
+						FROM cms_categories AS category
+						WHERE category.id = ?
+							AND category.type = ?
+							AND category.deleted_at IS NULL
+					)
+				)
+					AND NOT EXISTS (
+						SELECT 1
+						FROM json_each(?) AS requested_tag
+						WHERE NOT EXISTS (
+							SELECT 1
+							FROM cms_tags AS tag
+							WHERE tag.id = requested_tag.value
+								AND tag.deleted_at IS NULL
+						)
+					)
+			`).bind(
+				articleId,
+				body.type,
+				body.slug,
+				user.id,
+				categoryId,
+				categoryId,
+				body.type,
+				JSON.stringify(tags),
+			),
 			db.prepare(`
 				INSERT INTO cms_drafts (
 					article_id, content_json, version, updated_by,
 					title, description, category_id, tags_json,
 					thumbnail_url, seo_title, seo_description
 				)
-				VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+				SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?
+				WHERE EXISTS (
+					SELECT 1 FROM cms_articles WHERE id = ?
+				)
 			`).bind(
 				articleId,
 				content.serialized,
@@ -283,17 +313,33 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 				thumbnailUrl,
 				seoTitle,
 				seoDescription,
+				articleId,
 			),
 			db.prepare(`
 				INSERT INTO cms_audit_logs (id, actor_id, action, target_type, target_id, details_json)
-				VALUES (?, ?, 'article.created', 'article', ?, ?)
+				SELECT ?, ?, 'article.created', 'article', ?, ?
+				WHERE EXISTS (
+					SELECT 1 FROM cms_drafts WHERE article_id = ?
+				)
 			`).bind(
 				auditId,
 				user.id,
 				articleId,
 				JSON.stringify({ type: body.type, slug: body.slug, version: 1 }),
+				articleId,
 			),
 		]);
+
+		if (
+			results[0]?.meta?.changes !== 1 ||
+			results[1]?.meta?.changes !== 1 ||
+			results[2]?.meta?.changes !== 1
+		) {
+			return errorResponse(
+				"カテゴリーまたはタグが他の操作で更新されています。再読み込みしてください。",
+				409,
+			);
+		}
 	} catch {
 		const duplicate = await db.prepare(`
 			SELECT id FROM cms_articles WHERE type = ? AND slug = ? LIMIT 1

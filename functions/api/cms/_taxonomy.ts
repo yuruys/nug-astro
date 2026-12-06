@@ -5,6 +5,7 @@ export type CmsTaxonomyContentType = "guide" | "news" | "wiki";
 
 export interface CmsTaxonomyCategory {
         id: string;
+        version: number;
         type: CmsTaxonomyContentType;
         slug: string;
         name: string;
@@ -17,6 +18,7 @@ export interface CmsTaxonomyCategory {
 
 export interface CmsTaxonomyTag {
         id: string;
+        version: number;
         slug: string;
         name: string;
         description: string;
@@ -52,6 +54,7 @@ export function taxonomyNameKey(value: string): string {
 
 interface CategoryRow {
         id: string;
+        version: number;
         type: CmsTaxonomyContentType;
         slug: string;
         name: string;
@@ -64,6 +67,7 @@ interface CategoryRow {
 
 interface TagRow {
         id: string;
+        version: number;
         slug: string;
         name: string;
         description: string;
@@ -73,6 +77,7 @@ interface TagRow {
 function mapCategory(row: CategoryRow): CmsTaxonomyCategory {
         return {
                 id: row.id,
+                version: row.version,
                 type: row.type,
                 slug: row.slug,
                 name: row.name,
@@ -87,6 +92,7 @@ function mapCategory(row: CategoryRow): CmsTaxonomyCategory {
 function mapTag(row: TagRow): CmsTaxonomyTag {
         return {
                 id: row.id,
+                version: row.version,
                 slug: row.slug,
                 name: row.name,
                 description: row.description,
@@ -104,6 +110,7 @@ export async function loadCmsTaxonomy(db: D1Database): Promise<CmsTaxonomy> {
                         db.prepare(`
                                 SELECT
                                         id,
+                                        version,
                                         type,
                                         slug,
                                         name,
@@ -119,6 +126,7 @@ export async function loadCmsTaxonomy(db: D1Database): Promise<CmsTaxonomy> {
                         db.prepare(`
                                 SELECT
                                         id,
+                                        version,
                                         slug,
                                         name,
                                         description,
@@ -144,17 +152,12 @@ export async function loadCmsTaxonomy(db: D1Database): Promise<CmsTaxonomy> {
 
 /**
  * 記事に設定するカテゴリ・タグが有効か検証する。
- *
- * 論理削除済みの分類は、編集前から同じ記事に設定されていた場合のみ
- * 維持できる。新規設定や別の分類への変更には使用できない。
  */
 export async function validateCmsArticleTaxonomy(
         db: D1Database,
         type: CmsTaxonomyContentType,
         categoryId: string | null,
         tagIds: string[],
-        existingCategoryId: string | null,
-        existingTagIds: string[],
 ): Promise<Response | null> {
         if (tagIds.length > 10) {
                 return errorResponse(
@@ -183,23 +186,20 @@ export async function validateCmsArticleTaxonomy(
                         }>();
 
                         if (!category) {
-                                if (categoryId !== existingCategoryId) {
-                                        return errorResponse(
-                                                "指定されたカテゴリが見つかりません。",
-                                                400,
-                                        );
-                                }
+                                return errorResponse(
+                                        "指定されたカテゴリが見つかりません。",
+                                        400,
+                                );
                         } else if (category.type !== type) {
                                 return errorResponse(
                                         "記事種別と異なるカテゴリは設定できません。",
                                         400,
                                 );
                         } else if (
-                                category.deleted_at &&
-                                categoryId !== existingCategoryId
+                                category.deleted_at
                         ) {
                                 return errorResponse(
-                                        "削除済みカテゴリは新たに設定できません。",
+                                        "削除済みカテゴリは設定できません。",
                                         400,
                                 );
                         }
@@ -216,18 +216,15 @@ export async function validateCmsArticleTaxonomy(
                         }>();
 
                         if (!tag) {
-                                if (!existingTagIds.includes(tagId)) {
-                                        return errorResponse(
-                                                "指定されたタグが見つかりません。",
-                                                400,
-                                        );
-                                }
+                                return errorResponse(
+                                        "指定されたタグが見つかりません。",
+                                        400,
+                                );
                         } else if (
-                                tag.deleted_at &&
-                                !existingTagIds.includes(tagId)
+                                tag.deleted_at
                         ) {
                                 return errorResponse(
-                                        "削除済みタグは新たに設定できません。",
+                                        "削除済みタグは設定できません。",
                                         400,
                                 );
                         }

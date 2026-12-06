@@ -377,8 +377,6 @@ export const onRequestPut = withCmsApi(
 			article.type,
 			categoryId,
 			tags,
-			current.category_id,
-			parseStoredTags(current.tags_json),
 		);
 
 		if (taxonomyError) {
@@ -418,6 +416,26 @@ export const onRequestPut = withCmsApi(
 						AND cms_edit_locks.token_hash = ?
 						AND datetime(cms_edit_locks.expires_at) > datetime('now')
 				)
+				AND (
+					? IS NULL
+					OR EXISTS (
+						SELECT 1
+						FROM cms_categories AS category
+						WHERE category.id = ?
+							AND category.type = ?
+							AND category.deleted_at IS NULL
+					)
+				)
+				AND NOT EXISTS (
+					SELECT 1
+					FROM json_each(?) AS requested_tag
+					WHERE NOT EXISTS (
+						SELECT 1
+						FROM cms_tags AS tag
+						WHERE tag.id = requested_tag.value
+							AND tag.deleted_at IS NULL
+					)
+				)
 		`).bind(
 			content.serialized,
 			user.id,
@@ -433,6 +451,10 @@ export const onRequestPut = withCmsApi(
 			expectedVersion,
 			user.id,
 			lockTokenHash,
+			categoryId,
+			categoryId,
+			article.type,
+			JSON.stringify(tags),
 		);
 
 		const results = await db.batch<D1ExecResult>([

@@ -38,6 +38,12 @@ function validateDescription(value: unknown): value is string {
 		value.length <= 1000;
 }
 
+function validVersion(value: unknown): value is number {
+	return typeof value === "number" &&
+		Number.isSafeInteger(value) &&
+		value >= 1;
+}
+
 function isUniqueConstraintError(error: unknown): boolean {
 	return error instanceof Error &&
 		error.message.toLowerCase().includes("unique constraint");
@@ -197,7 +203,7 @@ function hasOnlyKeys(
 
 function categoryFields(
 	body: Record<string, unknown>,
-): Omit<CmsTaxonomyCategory, "id" | "type" | "deletedAt"> | null {
+): Omit<CmsTaxonomyCategory, "id" | "version" | "type" | "deletedAt"> | null {
 	const name = readName(body.name);
 	const parentId = body.parentId;
 	const sortOrder = body.sortOrder;
@@ -231,7 +237,7 @@ function categoryFields(
 
 function tagFields(
 	body: Record<string, unknown>,
-): Omit<CmsTaxonomyTag, "id" | "deletedAt"> | null {
+): Omit<CmsTaxonomyTag, "id" | "version" | "deletedAt"> | null {
 	const name = readName(body.name);
 
 	if (
@@ -608,6 +614,7 @@ export const onRequestPatch = withCmsApi(
 					!hasOnlyKeys(body, [
 						"kind",
 						"id",
+						"version",
 						"slug",
 						"name",
 						"description",
@@ -622,6 +629,10 @@ export const onRequestPatch = withCmsApi(
 					);
 				}
 
+				if (!validVersion(body.version)) {
+					return errorResponse("保存元のバージョンを指定してください。", 400);
+				}
+
 				const current = taxonomy.categories.find(
 					(category) => category.id === body.id,
 				);
@@ -633,6 +644,13 @@ export const onRequestPatch = withCmsApi(
 				if (current.deletedAt) {
 					return errorResponse(
 						"削除済みカテゴリーは編集できません。",
+						409,
+					);
+				}
+
+				if (current.version !== body.version) {
+					return errorResponse(
+						"カテゴリーが他のユーザーによって更新されています。再読み込みしてください。",
 						409,
 					);
 				}
@@ -677,6 +695,36 @@ export const onRequestPatch = withCmsApi(
 					);
 				}
 
+				if (
+					current.slug === fields.slug &&
+					current.name === fields.name &&
+					current.description === fields.description &&
+					current.color === fields.color &&
+					current.parentId === fields.parentId &&
+					current.sortOrder === fields.sortOrder
+				) {
+					const unchanged = await db.prepare(`
+						SELECT id
+						FROM cms_categories
+						WHERE id = ?
+							AND version = ?
+							AND deleted_at IS NULL
+					`).bind(current.id, body.version).first<{ id: string }>();
+
+					if (!unchanged) {
+						return errorResponse(
+							"カテゴリーが他のユーザーによって更新されています。再読み込みしてください。",
+							409,
+						);
+					}
+
+					return await respondWithTaxonomy(
+						env,
+						taxonomy,
+						user.role === "editor",
+					);
+				}
+
 				const results = await db.batch([
 					db.prepare(`
 						UPDATE cms_categories
@@ -688,9 +736,11 @@ export const onRequestPatch = withCmsApi(
 							color = ?,
 							parent_id = ?,
 							sort_order = ?,
+							version = version + 1,
 							updated_at = datetime('now')
 						WHERE id = ?
 							AND deleted_at IS NULL
+							AND version = ?
 					`).bind(
 						fields.slug,
 						fields.name,
@@ -700,6 +750,7 @@ export const onRequestPatch = withCmsApi(
 						fields.parentId,
 						fields.sortOrder,
 						current.id,
+						body.version,
 					),
 					db.prepare(`
 						INSERT INTO cms_audit_logs (
@@ -726,7 +777,7 @@ export const onRequestPatch = withCmsApi(
 
 				if (results[0]?.meta?.changes !== 1) {
 					return errorResponse(
-						"カテゴリーが更新されていません。再読み込みして確認してください。",
+						"カテゴリーが他のユーザーによって更新されたか、更新されていません。再読み込みして確認してください。",
 						409,
 					);
 				}
@@ -735,12 +786,17 @@ export const onRequestPatch = withCmsApi(
 					!hasOnlyKeys(body, [
 						"kind",
 						"id",
+						"version",
 						"slug",
 						"name",
 						"description",
 					])
 				) {
 					return errorResponse("タグの内容が不正です。", 400);
+				}
+
+				if (!validVersion(body.version)) {
+					return errorResponse("保存元のバージョンを指定してください。", 400);
 				}
 
 				const current = taxonomy.tags.find(
@@ -754,6 +810,13 @@ export const onRequestPatch = withCmsApi(
 				if (current.deletedAt) {
 					return errorResponse(
 						"削除済みタグは編集できません。",
+						409,
+					);
+				}
+
+				if (current.version !== body.version) {
+					return errorResponse(
+						"タグが他のユーザーによって更新されています。再読み込みしてください。",
 						409,
 					);
 				}
@@ -792,6 +855,33 @@ export const onRequestPatch = withCmsApi(
 					);
 				}
 
+				if (
+					current.slug === fields.slug &&
+					current.name === fields.name &&
+					current.description === fields.description
+				) {
+					const unchanged = await db.prepare(`
+						SELECT id
+						FROM cms_tags
+						WHERE id = ?
+							AND version = ?
+							AND deleted_at IS NULL
+					`).bind(current.id, body.version).first<{ id: string }>();
+
+					if (!unchanged) {
+						return errorResponse(
+							"タグが他のユーザーによって更新されています。再読み込みしてください。",
+							409,
+						);
+					}
+
+					return await respondWithTaxonomy(
+						env,
+						taxonomy,
+						user.role === "editor",
+					);
+				}
+
 				const results = await db.batch([
 					db.prepare(`
 						UPDATE cms_tags
@@ -800,15 +890,18 @@ export const onRequestPatch = withCmsApi(
 							name = ?,
 							name_key = ?,
 							description = ?,
+							version = version + 1,
 							updated_at = datetime('now')
 						WHERE id = ?
 							AND deleted_at IS NULL
+							AND version = ?
 					`).bind(
 						fields.slug,
 						fields.name,
 						taxonomyNameKey(fields.name),
 						fields.description,
 						current.id,
+						body.version,
 					),
 					db.prepare(`
 						INSERT INTO cms_audit_logs (
@@ -834,7 +927,7 @@ export const onRequestPatch = withCmsApi(
 
 				if (results[0]?.meta?.changes !== 1) {
 					return errorResponse(
-						"タグが更新されていません。再読み込みして確認してください。",
+						"タグが他のユーザーによって更新されたか、更新されていません。再読み込みして確認してください。",
 						409,
 					);
 				}
@@ -871,7 +964,8 @@ export const onRequestDelete = withCmsApi(
 				!isRecord(body) ||
 				(body.kind !== "category" && body.kind !== "tag") ||
 				!isCmsTaxonomyId(body.id) ||
-				!hasOnlyKeys(body, ["kind", "id"])
+				!hasOnlyKeys(body, ["kind", "id", "version"]) ||
+				!validVersion(body.version)
 			) {
 				return errorResponse("削除対象を正しく指定してください。", 400);
 			}
@@ -891,6 +985,13 @@ export const onRequestDelete = withCmsApi(
 				if (category.deletedAt) {
 					return errorResponse(
 						"カテゴリーは既に削除されています。",
+						409,
+					);
+				}
+
+				if (category.version !== body.version) {
+					return errorResponse(
+						"カテゴリーが他のユーザーによって更新されています。再読み込みしてください。",
 						409,
 					);
 				}
@@ -921,10 +1022,19 @@ export const onRequestDelete = withCmsApi(
 						UPDATE cms_categories
 						SET
 							deleted_at = datetime('now'),
+							version = version + 1,
 							updated_at = datetime('now')
 						WHERE id = ?
 							AND deleted_at IS NULL
-					`).bind(category.id),
+							AND version = ?
+							AND NOT EXISTS (
+								SELECT 1
+								FROM cms_articles AS article
+								INNER JOIN cms_drafts AS draft
+									ON draft.article_id = article.id
+								WHERE draft.category_id = cms_categories.id
+							)
+					`).bind(category.id, body.version),
 					db.prepare(`
 						INSERT INTO cms_audit_logs (
 							id,
@@ -970,6 +1080,13 @@ export const onRequestDelete = withCmsApi(
 					);
 				}
 
+				if (tag.version !== body.version) {
+					return errorResponse(
+						"タグが他のユーザーによって更新されています。再読み込みしてください。",
+						409,
+					);
+				}
+
 				const count = usage.tags.get(tag.id)?.total ?? 0;
 
 				if (count > 0) {
@@ -984,10 +1101,20 @@ export const onRequestDelete = withCmsApi(
 						UPDATE cms_tags
 						SET
 							deleted_at = datetime('now'),
+							version = version + 1,
 							updated_at = datetime('now')
 						WHERE id = ?
 							AND deleted_at IS NULL
-					`).bind(tag.id),
+							AND version = ?
+							AND NOT EXISTS (
+								SELECT 1
+								FROM cms_articles AS article
+								INNER JOIN cms_drafts AS draft
+									ON draft.article_id = article.id
+								INNER JOIN json_each(draft.tags_json) AS article_tag
+									ON article_tag.value = cms_tags.id
+							)
+					`).bind(tag.id, body.version),
 					db.prepare(`
 						INSERT INTO cms_audit_logs (
 							id,

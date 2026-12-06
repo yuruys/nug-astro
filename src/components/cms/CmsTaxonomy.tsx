@@ -9,6 +9,7 @@ type TaxonomyKind = "category" | "tag";
 
 interface Category {
 	id: string;
+	version: number;
 	type: ArticleType;
 	slug: string;
 	name: string;
@@ -23,6 +24,7 @@ interface Category {
 
 interface Tag {
 	id: string;
+	version: number;
 	slug: string;
 	name: string;
 	description: string;
@@ -38,6 +40,7 @@ interface TaxonomyData {
 
 interface CategoryForm {
 	id?: string;
+	version?: number;
 	type: ArticleType;
 	slug: string;
 	name: string;
@@ -49,6 +52,7 @@ interface CategoryForm {
 
 interface TagForm {
 	id?: string;
+	version?: number;
 	slug: string;
 	name: string;
 	description: string;
@@ -213,7 +217,12 @@ export default function CmsTaxonomy() {
 		try {
 			const body = {
 				kind: "category",
-				...(categoryForm.id ? { id: categoryForm.id } : { type: categoryForm.type }),
+				...(categoryForm.id
+					? {
+						id: categoryForm.id,
+						version: categoryForm.version,
+					}
+					: { type: categoryForm.type }),
 				slug: categoryForm.slug.trim(),
 				name: categoryForm.name,
 				description: categoryForm.description.trim(),
@@ -229,7 +238,16 @@ export default function CmsTaxonomy() {
 			setNotice({ message: categoryForm.id ? "カテゴリーを更新しました。" : "カテゴリーを追加しました。", error: false });
 			await load();
 		} catch (error) {
-			setNotice({ message: errorText(error), error: true });
+			if (categoryForm.id && error instanceof CmsTaxonomyApiError && error.status === 409) {
+				setCategoryForm(null);
+				setNotice({
+					message: "他の操作で更新されています。最新の情報を確認してから編集し直してください。",
+					error: true,
+				});
+				await load();
+			} else {
+				setNotice({ message: errorText(error), error: true });
+			}
 		} finally {
 			setBusy(false);
 		}
@@ -249,7 +267,16 @@ export default function CmsTaxonomy() {
 			setNotice({ message: tagForm.id ? "タグを更新しました。" : "タグを追加しました。", error: false });
 			await load();
 		} catch (error) {
-			setNotice({ message: errorText(error), error: true });
+			if (tagForm.id && error instanceof CmsTaxonomyApiError && error.status === 409) {
+				setTagForm(null);
+				setNotice({
+					message: "他の操作で更新されています。最新の情報を確認してから編集し直してください。",
+					error: true,
+				});
+				await load();
+			} else {
+				setNotice({ message: errorText(error), error: true });
+			}
 		} finally {
 			setBusy(false);
 		}
@@ -268,7 +295,7 @@ export default function CmsTaxonomy() {
 		try {
 			await requestApi("/api/cms/taxonomy", {
 				method: "DELETE",
-				body: JSON.stringify({ kind, id: item.id }),
+				body: JSON.stringify({ kind, id: item.id, version: item.version }),
 			});
 			setNotice({ message: `${label}を削除済みにしました。`, error: false });
 			await load();
@@ -285,6 +312,7 @@ export default function CmsTaxonomy() {
 		setTagForm(null);
 		setCategoryForm(category ? {
 			id: category.id,
+			version: category.version,
 			type: category.type,
 			slug: category.slug,
 			name: category.name,
@@ -298,7 +326,13 @@ export default function CmsTaxonomy() {
 	const startTagEdit = (tag?: Tag) => {
 		setNotice(null);
 		setCategoryForm(null);
-		setTagForm(tag ? { id: tag.id, slug: tag.slug, name: tag.name, description: tag.description } : { ...emptyTagForm });
+		setTagForm(tag ? {
+			id: tag.id,
+			version: tag.version,
+			slug: tag.slug,
+			name: tag.name,
+			description: tag.description,
+		} : { ...emptyTagForm });
 	};
 
 	if (roleLoading) {
