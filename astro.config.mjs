@@ -36,7 +36,7 @@ export default defineConfig({
        	 filter: (page) => {
             	const pathname = new URL(page).pathname;
 
-	            return !['/admin', '/account', '/wiki'].some(
+	            return !['/admin', '/account', '/cms', '/wiki'].some(
 	                (prefix) =>
 	                    pathname === prefix ||
 	                    pathname.startsWith(`${prefix}/`),

@@ -1,0 +1,8 @@
+/admin/cms /cms/ 301
+/admin/cms/ /cms/ 301
+/admin/cms/new /cms/new/ 301
+/admin/cms/new/ /cms/new/ 301
+/admin/cms/edit /cms/edit/ 301
+/admin/cms/edit/ /cms/edit/ 301
+/admin/cms/taxonomy /cms/taxonomy/ 301
+/admin/cms/taxonomy/ /cms/taxonomy/ 301

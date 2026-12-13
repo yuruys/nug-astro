@@ -66,7 +66,7 @@ Astroのビルド出力は `dist/` です。Pages Functions はルートの `fun
 
 従来の管理画面 `/admin/taxonomy/` では、攻略・ニュースの記事本文とカテゴリ・タグ割当をGitHub上のMarkdown frontmatterに保存し、定義カタログをD1の `taxonomy_categories` / `taxonomy_tags` で管理します。`migrations/0002_create_taxonomy_catalog.sql` が必要です。カテゴリ削除時は利用中の記事を「未分類」へ移し、タグ削除時はfrontmatterのタグ関連付けだけを外します。名称変更・削除の管理APIは、影響するfrontmatterを1つのGit tree commitで更新します。
 
-yuruport CMSのカテゴリー・タグ管理は `/admin/cms/taxonomy/` から利用し、CMS用定義の正本を `src/data/cms-taxonomy.json` とします。保存時は既存の `GITHUB_TOKEN` を使い、GitHub Contents APIのファイルSHAとブランチrevisionを検証します。CMS記事のカテゴリーID・タグIDはCMS専用D1の下書きメタデータに保存しますが、カテゴリー・タグ定義をD1へ複製しません。初期JSONは空で、従来の `/admin/taxonomy/` のカタログや公開記事frontmatterからの移行・同期は行いません。使用中や親子関係のある項目は削除できず、削除済み定義は既存記事参照を壊さないようJSON内に保持します。分類機能向けの追加D1マイグレーションはありません。
+yuruport CMSのカテゴリー・タグ管理は `/cms/taxonomy/` から利用し、CMS用定義の正本を `src/data/cms-taxonomy.json` とします。保存時は既存の `GITHUB_TOKEN` を使い、GitHub Contents APIのファイルSHAとブランチrevisionを検証します。CMS記事のカテゴリーID・タグIDはCMS専用D1の下書きメタデータに保存しますが、カテゴリー・タグ定義をD1へ複製しません。初期JSONは空で、従来の `/admin/taxonomy/` のカタログや公開記事frontmatterからの移行・同期は行いません。使用中や親子関係のある項目は削除できず、削除済み定義は既存記事参照を壊さないようJSON内に保持します。分類機能向けの追加D1マイグレーションはありません。
 
 ### CMS公開スナップショット API
 

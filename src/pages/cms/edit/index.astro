@@ -1,5 +1,5 @@
 ---
-import CmsTaxonomy from '../../../../components/cms/CmsTaxonomy';
+import CmsAdmin from '../../../components/cms/CmsAdmin';
 ---
 
 <!doctype html>
@@ -8,9 +8,9 @@ import CmsTaxonomy from '../../../../components/cms/CmsTaxonomy';
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
 		<meta name="robots" content="noindex, nofollow" />
-		<title>カテゴリー・タグ管理 | yuruport CMS</title>
+		<title>記事編集 | yuruport CMS</title>
 	</head>
 	<body>
-		<CmsTaxonomy client:only="react" />
+		<CmsAdmin client:only="react" mode="edit" />
 	</body>
 </html>

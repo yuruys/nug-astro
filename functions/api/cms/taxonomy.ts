@@ -367,15 +367,15 @@ function createAuditStatement(
 }
 
 export const onRequestGet = withCmsApi(
-	{ roles: ["admin", "editor"], csrf: false },
-	async ({ env }, user) => {
+	{ roles: ["admin"], csrf: false },
+	async ({ env }) => {
 		try {
 			const taxonomy = await loadCmsTaxonomy(getCmsDatabase(env));
 
 			return await respondWithTaxonomy(
 				env,
 				taxonomy,
-				user.role === "editor",
+				false,
 			);
 		} catch (error) {
 			return taxonomyErrorResponse(error);
@@ -384,7 +384,7 @@ export const onRequestGet = withCmsApi(
 );
 
 export const onRequestPost = withCmsApi(
-	{ roles: ["admin", "editor"] },
+	{ roles: ["admin"] },
 	async ({ request, env }, user) => {
 		try {
 			const db = getCmsDatabase(env);
@@ -521,7 +521,7 @@ export const onRequestPost = withCmsApi(
 				return await respondWithTaxonomy(
 					env,
 					updated,
-					user.role === "editor",
+					false,
 					201,
 					usage,
 				);
@@ -592,7 +592,7 @@ export const onRequestPost = withCmsApi(
 			return await respondWithTaxonomy(
 				env,
 				updated,
-				user.role === "editor",
+				false,
 				201,
 				usage,
 			);
@@ -610,7 +610,7 @@ export const onRequestPost = withCmsApi(
 );
 
 export const onRequestPatch = withCmsApi(
-	{ roles: ["admin", "editor"] },
+	{ roles: ["admin"] },
 	async ({ request, env }, user) => {
 		try {
 			const db = getCmsDatabase(env);
@@ -745,7 +745,7 @@ export const onRequestPatch = withCmsApi(
 					return await respondWithTaxonomy(
 						env,
 						taxonomy,
-						user.role === "editor",
+						false,
 						200,
 						responseUsage,
 					);
@@ -857,22 +857,7 @@ export const onRequestPatch = withCmsApi(
 				}
 
 				const usage = await loadUsage(env);
-				if (user.role === "editor" && !usage.tagsComplete) {
-					return errorResponse(
-						"既存記事のタグ形式が不正なため、使用状況を確認できずタグを編集できません。記事データを修正してから再試行してください。",
-						409,
-					);
-				}
 
-				if (
-					user.role === "editor" &&
-					(usage.tags.get(current.id)?.guideNews ?? 0) > 0
-				) {
-					return errorResponse(
-						"Guide・News記事で使用中のタグは編集できません。",
-						403,
-					);
-				}
 
 				const fields = tagFields(body);
 
@@ -919,7 +904,7 @@ export const onRequestPatch = withCmsApi(
 					return await respondWithTaxonomy(
 						env,
 						taxonomy,
-						user.role === "editor",
+						false,
 						200,
 						usage,
 					);
@@ -989,7 +974,7 @@ export const onRequestPatch = withCmsApi(
 			return await respondWithTaxonomy(
 				env,
 				updatedTaxonomy,
-				user.role === "editor",
+				false,
 				200,
 				responseUsage,
 			);
@@ -1210,7 +1195,7 @@ export const onRequestDelete = withCmsApi(
 			return await respondWithTaxonomy(
 				env,
 				updated,
-				user.role === "editor",
+				false,
 			);
 		} catch (error) {
 			if (isUniqueConstraintError(error)) {

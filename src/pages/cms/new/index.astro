@@ -1,5 +1,5 @@
 ---
-import CmsAdmin from '../../../../components/cms/CmsAdmin';
+import CmsAdmin from '../../../components/cms/CmsAdmin';
 
 const requestedType = Astro.url.searchParams.get('type');
 const initialType = requestedType === 'news' || requestedType === 'wiki' ? requestedType : 'guide';

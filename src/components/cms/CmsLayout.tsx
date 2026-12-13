@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 export type CmsRole = "admin" | "editor" | "user";
-export type CmsActivePage = "dashboard" | "guide" | "news" | "wiki" | "taxonomy";
+export type CmsActivePage = "dashboard" | "guide" | "news" | "wiki" | "taxonomy" | "servers" | "users" | "audit" | "me";
 
 interface CmsLayoutProps {
 	role: CmsRole | null;
@@ -95,20 +95,30 @@ export default function CmsLayout({
 					)}
 
 					{role === "admin" && (
-						<a
-							className={`cms-nav-link${active === "taxonomy" ? " is-active" : ""}`}
-							href="/cms/taxonomy/"
-							aria-current={active === "taxonomy" ? "page" : undefined}
-						>
-							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span>
-							<span>カテゴリー・タグ</span>
-						</a>
+						<>
+							<p className="cms-nav-label">管理</p>
+							<a className={`cms-nav-link${active === "taxonomy" ? " is-active" : ""}`} href="/cms/taxonomy/" aria-current={active === "taxonomy" ? "page" : undefined}>
+								<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
+							</a>
+							<a className={`cms-nav-link${active === "servers" ? " is-active" : ""}`} href="/cms/servers/" aria-current={active === "servers" ? "page" : undefined}>
+								<span aria-hidden="true">▦</span><span>サーバー管理</span>
+							</a>
+							<a className={`cms-nav-link${active === "users" ? " is-active" : ""}`} href="/cms/users/" aria-current={active === "users" ? "page" : undefined}>
+								<span aria-hidden="true">♙</span><span>ユーザー管理</span>
+							</a>
+							<a className={`cms-nav-link${active === "audit" ? " is-active" : ""}`} href="/cms/audit/" aria-current={active === "audit" ? "page" : undefined}>
+								<span aria-hidden="true">◷</span><span>統合監査ログ</span>
+							</a>
+						</>
 					)}
+					<a className={`cms-nav-link${active === "me" ? " is-active" : ""}`} href="/cms/me/" aria-current={active === "me" ? "page" : undefined}>
+						<span aria-hidden="true">◉</span><span>マイページ</span>
+					</a>
 				</nav>
 
 				<div className="cms-sidebar-footer">
 					<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
-					<a className="cms-account-link" href="/account/">
+					<a className="cms-account-link" href="/cms/me/">
 						<span>
 							<strong>{displayName || "アカウント"}</strong>
 							<small>{roleLabel(role)}</small>
@@ -130,7 +140,7 @@ export default function CmsLayout({
 					<div className="cms-breadcrumb">{breadcrumb}</div>
 					<div className="cms-topbar-actions">
 						{actions}
-						<a className="cms-topbar-link" href="/account/">アカウント</a>
+						<a className="cms-topbar-link" href="/cms/me/">アカウント</a>
 					</div>
 				</header>
 				{children}

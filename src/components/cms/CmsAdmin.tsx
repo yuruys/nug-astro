@@ -367,10 +367,10 @@ function isPublicationOperation(value: unknown): value is PublicationOperation {
 }
 
 function publicationStatusLabel(
-	operation: PublicationOperation,
+	status: PublicationOperationStatus,
 	type: ArticleType,
 ): string {
-	switch (operation.status) {
+	switch (status) {
 		case "queued":
 			return "公開処理待ち";
 		case "validating":
@@ -1696,7 +1696,8 @@ export default function CmsAdmin({
 		if (!state) return "確認中";
 		if (state === "none") return "反映履歴なし";
 		if (state === "error") return "取得失敗";
-		return publicationStatusLabel(state);
+		const type = dashboardArticles.find((article) => article.id === articleId)?.type ?? "wiki";
+		return publicationStatusLabel(state as PublicationOperationStatus, type);
 	};
 
 	if (mode === "dashboard") {
@@ -1720,14 +1721,19 @@ export default function CmsAdmin({
 							</a>
 						))}
 					</nav>
-					{(role === "admin" || role === "editor") && (
-						<a className="cms-nav-link" href="/cms/taxonomy/">
-							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
-						</a>
+					{role === "admin" && (
+						<>
+							<p className="cms-nav-label">管理</p>
+							<a className="cms-nav-link" href="/cms/taxonomy/"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span></a>
+							<a className="cms-nav-link" href="/cms/servers/"><span aria-hidden="true">▦</span><span>サーバー管理</span></a>
+							<a className="cms-nav-link" href="/cms/users/"><span aria-hidden="true">♙</span><span>ユーザー管理</span></a>
+							<a className="cms-nav-link" href="/cms/audit/"><span aria-hidden="true">◷</span><span>統合監査ログ</span></a>
+						</>
 					)}
+					<a className="cms-nav-link" href="/cms/me/"><span aria-hidden="true">◉</span><span>マイページ</span></a>
 					<div className="cms-sidebar-footer">
 						<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
-						<a className="cms-account-link" href="/account/">
+						<a className="cms-account-link" href="/cms/me/">
 							<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
 							<span aria-hidden="true">↗</span>
 						</a>
@@ -1737,7 +1743,7 @@ export default function CmsAdmin({
 					<header className="cms-topbar">
 						<button className="cms-mobile-menu" type="button" aria-label="ナビゲーションを開閉" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>☰</button>
 						<div className="cms-breadcrumb"><span>CMS</span><span aria-hidden="true">/</span><strong>ホーム</strong></div>
-						<a className="cms-topbar-link" href="/account/">アカウント</a>
+						<a className="cms-topbar-link" href="/cms/me/">アカウント</a>
 					</header>
 					<main className="cms-list-page cms-dashboard-page">
 						{roleLoading ? (
@@ -1752,7 +1758,7 @@ export default function CmsAdmin({
 								<p className="cms-eyebrow">YURUPORT CONTENT STUDIO</p>
 								<h1>記事管理を利用できません</h1>
 								<p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p>
-								<a className="cms-secondary-button" href="/account/">アカウントを確認</a>
+								<a className="cms-secondary-button" href="/cms/me/">アカウントを確認</a>
 							</div>
 						) : (
 							<>
@@ -1863,14 +1869,19 @@ export default function CmsAdmin({
 							</a>
 						))}
 					</nav>
-					{(role === "admin" || role === "editor") && (
-						<a className="cms-nav-link" href="/cms/taxonomy/">
-							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
-						</a>
+					{role === "admin" && (
+						<>
+							<p className="cms-nav-label">管理</p>
+							<a className="cms-nav-link" href="/cms/taxonomy/"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span></a>
+							<a className="cms-nav-link" href="/cms/servers/"><span aria-hidden="true">▦</span><span>サーバー管理</span></a>
+							<a className="cms-nav-link" href="/cms/users/"><span aria-hidden="true">♙</span><span>ユーザー管理</span></a>
+							<a className="cms-nav-link" href="/cms/audit/"><span aria-hidden="true">◷</span><span>統合監査ログ</span></a>
+						</>
 					)}
+					<a className="cms-nav-link" href="/cms/me/"><span aria-hidden="true">◉</span><span>マイページ</span></a>
 					<div className="cms-sidebar-footer">
 						<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
-						<a className="cms-account-link" href="/account/">
+						<a className="cms-account-link" href="/cms/me/">
 							<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
 							<span aria-hidden="true">↗</span>
 						</a>
@@ -1887,7 +1898,7 @@ export default function CmsAdmin({
 							onClick={() => setSidebarOpen((open) => !open)}
 						>☰</button>
 						<div className="cms-breadcrumb"><a href="/cms/">CMS</a><span aria-hidden="true">/</span><strong>{activeTypeInfo.label}記事</strong></div>
-						<a className="cms-topbar-link" href="/account/">アカウント</a>
+						<a className="cms-topbar-link" href="/cms/me/">アカウント</a>
 					</header>
 					<main className="cms-list-page">
 						{roleLoading ? (
@@ -1901,7 +1912,7 @@ export default function CmsAdmin({
 							<div className="cms-access-state">
 								<h1>記事管理を利用できません</h1>
 								<p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p>
-								<a className="cms-secondary-button" href="/account/">アカウントを確認</a>
+								<a className="cms-secondary-button" href="/cms/me/">アカウントを確認</a>
 							</div>
 						) : (
 							<>
@@ -2040,7 +2051,7 @@ export default function CmsAdmin({
 		return (
 			<div className="cms-root cms-loading-root">
 				<div className="cms-loading-card cms-access-state">
-					{roleError ? <><h1>ログイン状態を確認できませんでした</h1><p role="alert">{roleError}</p><button className="cms-secondary-button" type="button" onClick={() => window.location.reload()}>再読み込み</button></> : <><h1>記事管理を利用できません</h1><p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p><a className="cms-secondary-button" href="/account/">アカウントを確認</a></>}
+					{roleError ? <><h1>ログイン状態を確認できませんでした</h1><p role="alert">{roleError}</p><button className="cms-secondary-button" type="button" onClick={() => window.location.reload()}>再読み込み</button></> : <><h1>記事管理を利用できません</h1><p>CMS記事管理には管理者またはWiki編集者の権限が必要です。</p><a className="cms-secondary-button" href="/cms/me/">アカウントを確認</a></>}
 				</div>
 			</div>
 		);
@@ -2093,12 +2104,18 @@ export default function CmsAdmin({
 						</a>
 					))}
 				</nav>
-				<a className="cms-nav-link" href="/cms/taxonomy/">
-					<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
-				</a>
+				{role === "admin" && (
+					<>
+						<a className="cms-nav-link" href="/cms/taxonomy/"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span></a>
+						<a className="cms-nav-link" href="/cms/servers/"><span aria-hidden="true">▦</span><span>サーバー管理</span></a>
+						<a className="cms-nav-link" href="/cms/users/"><span aria-hidden="true">♙</span><span>ユーザー管理</span></a>
+						<a className="cms-nav-link" href="/cms/audit/"><span aria-hidden="true">◷</span><span>統合監査ログ</span></a>
+					</>
+				)}
+				<a className="cms-nav-link" href="/cms/me/"><span aria-hidden="true">◉</span><span>マイページ</span></a>
 				<div className="cms-sidebar-footer">
 					<span className="cms-sidebar-footer-mark" aria-hidden="true">●</span>
-					<a className="cms-account-link" href="/account/">
+					<a className="cms-account-link" href="/cms/me/">
 						<span><strong>アカウント</strong><small>ユーザー情報を確認</small></span>
 						<span aria-hidden="true">↗</span>
 					</a>
@@ -2168,7 +2185,7 @@ export default function CmsAdmin({
 							aria-live="polite"
 						>
 							<strong>
-								{publicationStatusLabel(publication, currentType)}
+								{publicationStatusLabel(publication.status, currentType)}
 								{publication.expected_revision_number
 									? `（revision ${publication.expected_revision_number}）`
 									: ""}
