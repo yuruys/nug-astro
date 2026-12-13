@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { onRequestDelete, onRequestPatch } from "./taxonomy.ts";
+import { readFile } from "node:fs/promises";
+import { onRequestDelete, onRequestPatch, onRequestPost } from "./taxonomy.ts";
+import { parseTags } from "./_articles.ts";
 
 const CATEGORY_ID = "4d18521a-ecb7-4a14-9df5-8d256f4c8649";
 const TAG_ID = "5d18521a-ecb7-4a14-9df5-8d256f4c8649";
@@ -280,7 +282,11 @@ function createSqliteDatabase() {
 			name TEXT NOT NULL,
 			name_key TEXT NOT NULL,
 			description TEXT NOT NULL,
-			color TEXT NOT NULL,
+			color TEXT NOT NULL CHECK (
+				length(color) = 7
+				AND substr(color, 1, 1) = '#'
+				AND substr(color, 2) NOT GLOB '*[^0-9A-Fa-f]*'
+			),
 			parent_id TEXT,
 			sort_order INTEGER NOT NULL,
 			deleted_at TEXT,
@@ -314,6 +320,14 @@ function createSqliteDatabase() {
 			target_id TEXT NOT NULL,
 			details_json TEXT NOT NULL
 		);
+		CREATE UNIQUE INDEX idx_test_categories_active_slug
+			ON cms_categories(type, slug) WHERE deleted_at IS NULL;
+		CREATE UNIQUE INDEX idx_test_categories_active_name
+			ON cms_categories(type, name_key) WHERE deleted_at IS NULL;
+		CREATE UNIQUE INDEX idx_test_tags_active_slug
+			ON cms_tags(slug) WHERE deleted_at IS NULL;
+		CREATE UNIQUE INDEX idx_test_tags_active_name
+			ON cms_tags(name_key) WHERE deleted_at IS NULL;
 		INSERT INTO users VALUES ('admin-id', 'Admin', 'admin');
 		INSERT INTO sessions VALUES ('session-id', 'admin-id', '2999-01-01 00:00:00');
 		INSERT INTO cms_categories (
@@ -385,6 +399,416 @@ function sqliteAuditCount(db) {
 	return db.sqlite.prepare(
 		"SELECT COUNT(*) AS count FROM cms_audit_logs",
 	).get().count;
+}
+
+test("category color migration preserves data, indexes, foreign keys, and triggers", async () => {
+	const db = new DatabaseSync(":memory:");
+	const migrationFiles = [
+		"0001_initial_schema.sql",
+		"0002_article_metadata.sql",
+		"0003_taxonomy_tables.sql",
+		"0004_audit_logs_immutable.sql",
+		"0005_publication_metadata.sql",
+		"0006_cms_publisher_leases.sql",
+	];
+	try {
+		db.exec("PRAGMA foreign_keys = ON");
+		for (const file of migrationFiles) {
+			db.exec(await readFile(
+				new URL(`../../../cms-migrations/${file}`, import.meta.url),
+				"utf8",
+			));
+		}
+
+		const parentId = "parent-category";
+		const childId = "child-category";
+		const tagId = "existing-tag";
+		db.prepare(`
+			INSERT INTO cms_categories (
+				id, type, slug, name, name_key, description, color, parent_id,
+				sort_order, version
+			) VALUES (?, 'wiki', ?, ?, ?, 'kept', '#123456', ?, 2, ?)
+		`).run(parentId, "parent", "Parent", "parent", null, 4);
+		db.prepare(`
+			INSERT INTO cms_categories (
+				id, type, slug, name, name_key, description, color, parent_id,
+				sort_order, version
+			) VALUES (?, 'wiki', ?, ?, ?, 'kept', '#ABCDEF', ?, 3, ?)
+		`).run(childId, "child", "Child", "child", parentId, 7);
+		db.prepare(`
+			INSERT INTO cms_tags (id, slug, name, name_key, description)
+			VALUES (?, 'existing', 'Existing', 'existing', 'kept')
+		`).run(tagId);
+		db.prepare(`
+			INSERT INTO cms_articles (id, type, slug, author_id)
+			VALUES ('article', 'wiki', 'article', 'author')
+		`).run();
+		db.prepare(`
+			INSERT INTO cms_drafts (
+				article_id, content_json, updated_by, category_id, tags_json
+			) VALUES ('article', '[]', 'author', ?, ?)
+		`).run(childId, JSON.stringify([tagId]));
+		db.prepare(`
+			INSERT INTO cms_audit_logs (
+				id, actor_id, action, target_type, target_id, details_json
+			) VALUES ('audit', 'author', 'category.created', 'category', ?, '{}')
+		`).run(parentId);
+
+		db.exec("BEGIN");
+		try {
+			db.exec(await readFile(
+				new URL("../../../cms-migrations/0007_cms_category_color_constraint.sql", import.meta.url),
+				"utf8",
+			));
+			db.exec("COMMIT");
+		} catch (error) {
+			db.exec("ROLLBACK");
+			throw error;
+		}
+
+		const categories = db.prepare(`
+			SELECT id, parent_id, color, version
+			FROM cms_categories
+			ORDER BY id
+		`).all();
+		assert.deepEqual(
+			categories.map(({ id, parent_id, color, version }) => ({ id, parent_id, color, version })),
+			[
+				{ id: childId, parent_id: parentId, color: "#ABCDEF", version: 7 },
+				{ id: parentId, parent_id: null, color: "#123456", version: 4 },
+			],
+		);
+		assert.equal(db.prepare(
+			"SELECT category_id FROM cms_drafts WHERE article_id = 'article'",
+		).get().category_id, childId);
+		assert.equal(db.prepare("SELECT COUNT(*) AS count FROM cms_tags").get().count, 1);
+		assert.equal(db.prepare("SELECT COUNT(*) AS count FROM cms_audit_logs").get().count, 1);
+		assert.deepEqual(
+			db.prepare(`
+				SELECT name FROM sqlite_master
+				WHERE type = 'index' AND tbl_name = 'cms_categories'
+					AND name NOT LIKE 'sqlite_%'
+				ORDER BY name
+			`).all().map(({ name }) => name),
+			[
+				"idx_cms_categories_active_name",
+				"idx_cms_categories_active_slug",
+				"idx_cms_categories_parent",
+				"idx_cms_categories_type_order",
+			],
+		);
+		assert.equal(
+			db.prepare("PRAGMA foreign_key_list(cms_categories)").get().table,
+			"cms_categories",
+		);
+		assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+		assert.deepEqual(
+			db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+				.all().map(({ name }) => name),
+			["trg_cms_audit_logs_no_delete", "trg_cms_audit_logs_no_update"],
+		);
+		assert.throws(
+			() => db.prepare("DELETE FROM cms_categories WHERE id = ?").run(parentId),
+			/FOREIGN KEY constraint failed/,
+		);
+
+		for (const [index, color] of ["#a1B2c3", "#000000", "#FFFFFF"].entries()) {
+			db.prepare(`
+				INSERT INTO cms_categories (id, type, slug, name, name_key, color)
+				VALUES (?, 'wiki', ?, ?, ?, ?)
+			`).run(`valid-color-${index}`, `valid-color-${index}`, `Valid ${index}`, `valid-${index}`, color);
+		}
+		for (const [index, color] of ["#12345", "#1234567", "#GGGGGG", "123456"].entries()) {
+			assert.throws(() => db.prepare(`
+				INSERT INTO cms_categories (id, type, slug, name, name_key, color)
+				VALUES (?, 'wiki', ?, ?, ?, ?)
+			`).run(`invalid-color-${index}`, `invalid-color-${index}`, `Invalid ${index}`, `invalid-${index}`, color));
+		}
+	} finally {
+		db.close();
+	}
+});
+
+test("category create validates six-digit hexadecimal colors", async () => {
+	const db = createSqliteDatabase();
+	try {
+		for (const [index, color] of ["#a1B2c3", "#000000", "#FFFFFF"].entries()) {
+			const slug = `valid-color-${index}`;
+			const { response } = await callSqliteRoute(onRequestPost, db, "POST", {
+				kind: "category",
+				type: "wiki",
+				slug,
+				name: `Valid color ${index}`,
+				description: "",
+				color,
+				parentId: null,
+				sortOrder: 1,
+			});
+			assert.equal(response.status, 201);
+			assert.equal(
+				db.sqlite.prepare("SELECT color FROM cms_categories WHERE slug = ?").get(slug).color,
+				color.toUpperCase(),
+			);
+		}
+
+		for (const [index, color] of ["#12345", "#1234567", "#GGGGGG", "123456"].entries()) {
+			const { response } = await callSqliteRoute(onRequestPost, db, "POST", {
+				kind: "category",
+				type: "wiki",
+				slug: `invalid-color-${index}`,
+				name: `Invalid color ${index}`,
+				description: "",
+				color,
+				parentId: null,
+				sortOrder: 1,
+			});
+			assert.equal(response.status, 400);
+		}
+		assert.equal(sqliteAuditCount(db), 3);
+	} finally {
+		db.close();
+	}
+});
+
+test("category edit accepts mixed-case hexadecimal colors", async () => {
+	const db = createSqliteDatabase();
+	try {
+		const { response } = await callSqliteRoute(onRequestPatch, db, "PATCH", {
+			kind: "category",
+			id: CATEGORY_ID,
+			version: 3,
+			slug: "basics",
+			name: "Basics",
+			description: "Getting started",
+			color: "#a1B2c3",
+			parentId: null,
+			sortOrder: 0,
+		});
+		assert.equal(response.status, 200);
+		assert.equal(sqliteTaxonomyRow(db, "category").color, "#A1B2C3");
+		assert.equal(sqliteAuditCount(db), 1);
+	} finally {
+		db.close();
+	}
+});
+
+function insertUsageArticle(db, {
+	id = "article-usage",
+	type = "wiki",
+	categoryId = null,
+	tagsJson = "[]",
+} = {}) {
+	db.sqlite.prepare(
+		"INSERT INTO cms_articles (id, type, status) VALUES (?, ?, 'draft')",
+	).run(id, type);
+	db.sqlite.prepare(
+		"INSERT INTO cms_drafts (article_id, category_id, tags_json) VALUES (?, ?, ?)",
+	).run(id, categoryId, tagsJson);
+}
+
+test("article tag input accepts only string arrays", () => {
+	assert.deepEqual(parseTags([TAG_ID]), [TAG_ID]);
+});
+
+test("article tag input rejects an object", () => {
+	assert.equal(parseTags({ tag: TAG_ID }), null);
+});
+
+test("article tag input rejects arrays containing non-strings", () => {
+	assert.equal(parseTags([TAG_ID, 1]), null);
+});
+
+test("category create returns the saved category and matching usage", async () => {
+	const db = createSqliteDatabase();
+	try {
+		const { response, payload } = await callSqliteRoute(onRequestPost, db, "POST", {
+			kind: "category",
+			type: "wiki",
+			slug: "advanced",
+			name: "Advanced",
+			description: "Advanced topics",
+			color: "#123456",
+			parentId: null,
+			sortOrder: 2,
+		});
+		const saved = db.sqlite.prepare(
+			"SELECT * FROM cms_categories WHERE slug = 'advanced'",
+		).get();
+		const returned = payload.data.categories.find((entry) => entry.id === saved.id);
+
+		assert.equal(response.status, 201);
+		assert.equal(returned.slug, saved.slug);
+		assert.equal(returned.version, saved.version);
+		assert.equal(returned.articleCount, 0);
+		assert.equal(sqliteAuditCount(db), 1);
+	} finally {
+		db.close();
+	}
+});
+
+test("tag create returns the saved tag and matching usage", async () => {
+	const db = createSqliteDatabase();
+	try {
+		const { response, payload } = await callSqliteRoute(onRequestPost, db, "POST", {
+			kind: "tag",
+			slug: "troubleshooting",
+			name: "Troubleshooting",
+			description: "Troubleshooting notes",
+		});
+		const saved = db.sqlite.prepare(
+			"SELECT * FROM cms_tags WHERE slug = 'troubleshooting'",
+		).get();
+		const returned = payload.data.tags.find((entry) => entry.id === saved.id);
+
+		assert.equal(response.status, 201);
+		assert.equal(returned.slug, saved.slug);
+		assert.equal(returned.version, saved.version);
+		assert.equal(returned.articleCount, 0);
+		assert.equal(sqliteAuditCount(db), 1);
+	} finally {
+		db.close();
+	}
+});
+
+for (const [kind, body] of [
+	["category", {
+		kind: "category", type: "wiki", slug: "basics", name: "Another basics",
+		description: "Duplicate slug", color: "#123456", parentId: null, sortOrder: 1,
+	}],
+	["tag", {
+		kind: "tag", slug: "setup", name: "Another setup", description: "Duplicate slug",
+	}],
+]) {
+	test(`${kind} duplicate create is rejected before saving`, async () => {
+		const db = createSqliteDatabase();
+		try {
+			const { response } = await callSqliteRoute(onRequestPost, db, "POST", body);
+			assert.equal(response.status, 409);
+			assert.equal(db.batches.length, 0);
+			assert.equal(sqliteAuditCount(db), 0);
+		} finally {
+			db.close();
+		}
+	});
+
+	test(`${kind} unique constraint race returns 409 without an audit row`, async () => {
+		const db = createSqliteDatabase();
+		try {
+			const slug = `racing-${kind}`;
+			db.beforeNextBatch = (sqlite) => {
+				if (kind === "category") {
+					sqlite.prepare(`
+						INSERT INTO cms_categories (
+							id, type, slug, name, name_key, description, color, parent_id, sort_order
+						) VALUES ('competing-category', 'wiki', ?, 'Competing', 'competing', '', '#123456', NULL, 0)
+					`).run(slug);
+				} else {
+					sqlite.prepare(`
+						INSERT INTO cms_tags (id, slug, name, name_key, description)
+						VALUES ('competing-tag', ?, 'Competing', 'competing', '')
+					`).run(slug);
+				}
+			};
+			const body = kind === "category"
+				? {
+					kind, type: "wiki", slug, name: "Racing category", description: "Race",
+					color: "#123456", parentId: null, sortOrder: 1,
+				}
+				: { kind, slug, name: "Racing tag", description: "Race" };
+			const { response } = await callSqliteRoute(onRequestPost, db, "POST", body);
+
+			assert.equal(response.status, 409);
+			assert.equal(sqliteAuditCount(db), 0);
+			assert.equal(db.sqlite.prepare(
+				kind === "category"
+					? "SELECT COUNT(*) AS count FROM cms_categories WHERE slug = ?"
+					: "SELECT COUNT(*) AS count FROM cms_tags WHERE slug = ?",
+			).get(slug).count, 1);
+		} finally {
+			db.close();
+		}
+	});
+}
+
+for (const [kind, id, fields, expectedUsage] of [
+	["category", CATEGORY_ID, {
+		slug: "fundamentals",
+		name: "Fundamentals",
+		description: "Updated category",
+		color: "#123456",
+		parentId: null,
+		sortOrder: 1,
+	}, { articleCount: 1 }],
+	["tag", TAG_ID, {
+		slug: "installation",
+		name: "Installation",
+		description: "Updated tag",
+	}, { articleCount: 1, guideNewsArticleCount: 1 }],
+]) {
+	test(`${kind} edit response matches the saved row and usage counts`, async () => {
+		const db = createSqliteDatabase();
+		try {
+			insertUsageArticle(db, {
+				id: `article-${kind}-usage`,
+				type: "news",
+				categoryId: kind === "category" ? id : null,
+				tagsJson: JSON.stringify(kind === "tag" ? [id] : []),
+			});
+			const { response, payload } = await callSqliteRoute(onRequestPatch, db, "PATCH", {
+				kind,
+				id,
+				version: 3,
+				...fields,
+			});
+			const row = sqliteTaxonomyRow(db, kind);
+			const returned = (kind === "category" ? payload.data.categories : payload.data.tags)
+				.find((entry) => entry.id === id);
+
+			assert.equal(response.status, 200);
+			assert.equal(returned.slug, row.slug);
+			assert.equal(returned.version, row.version);
+			for (const [field, value] of Object.entries(expectedUsage)) {
+				assert.equal(returned[field], value);
+			}
+			assert.equal(sqliteAuditCount(db), 1);
+		} finally {
+			db.close();
+		}
+	});
+}
+
+for (const [description, tagsJson, kind, route, method, body] of [
+	["object", JSON.stringify({ tag: TAG_ID }), "category", onRequestPost, "POST", {
+		kind: "category", type: "wiki", slug: "object-safe", name: "Object safe",
+		description: "Safe", color: "#123456", parentId: null, sortOrder: 1,
+	}],
+	["non-string array", JSON.stringify([TAG_ID, 7]), "tag", onRequestPost, "POST", {
+		kind: "tag", slug: "array-safe", name: "Array safe", description: "Safe",
+	}],
+	["object on edit", JSON.stringify({ tag: TAG_ID }), "category", onRequestPatch, "PATCH", {
+		kind: "category", id: CATEGORY_ID, version: 3, slug: "object-edit",
+		name: "Object edit", description: "Safe", color: "#123456", parentId: null, sortOrder: 1,
+	}],
+	["non-string array on edit", JSON.stringify([TAG_ID, false]), "tag", onRequestPatch, "PATCH", {
+		kind: "tag", id: TAG_ID, version: 3, slug: "array-edit", name: "Array edit", description: "Safe",
+	}],
+]) {
+	test(`${kind} save succeeds when existing tags_json is a ${description}`, async () => {
+		const db = createSqliteDatabase();
+		try {
+			insertUsageArticle(db, { tagsJson });
+			const { response, payload } = await callSqliteRoute(route, db, method, body);
+			const saved = kind === "category"
+				? db.sqlite.prepare("SELECT * FROM cms_categories WHERE slug = ?").get(body.slug)
+				: db.sqlite.prepare("SELECT * FROM cms_tags WHERE slug = ?").get(body.slug);
+
+			assert.equal(response.status, method === "POST" ? 201 : 200, JSON.stringify(payload));
+			assert.ok(saved);
+			assert.equal(sqliteAuditCount(db), 1);
+		} finally {
+			db.close();
+		}
+	});
 }
 
 for (const [kind, id, changedFields, unchangedFields] of [

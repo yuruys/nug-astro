@@ -19,6 +19,7 @@ import { getCmsDatabase } from "../../../src/lib/cms/db";
 interface TaxonomyUsage {
 	categories: Map<string, number>;
 	tags: Map<string, { total: number; guideNews: number }>;
+	tagsComplete: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -64,6 +65,7 @@ async function loadUsage(env: Env): Promise<TaxonomyUsage> {
 
 	const categories = new Map<string, number>();
 	const tags = new Map<string, { total: number; guideNews: number }>();
+	let tagsComplete = true;
 
 	for (const row of result.results ?? []) {
 		if (row.category_id) {
@@ -78,22 +80,19 @@ async function loadUsage(env: Env): Promise<TaxonomyUsage> {
 		try {
 			articleTags = JSON.parse(row.tags_json);
 		} catch {
-			throw new Error("Stored CMS tags are invalid");
+			tagsComplete = false;
+			continue;
 		}
 
-		if (!Array.isArray(articleTags)) {
-			throw new Error("Stored CMS tags are invalid");
+		if (
+			!Array.isArray(articleTags) ||
+			articleTags.some((tag) => typeof tag !== "string")
+		) {
+			tagsComplete = false;
+			continue;
 		}
 
-		const tagIds = articleTags.filter(
-			(tag): tag is string => typeof tag === "string",
-		);
-
-		if (tagIds.length !== articleTags.length) {
-			throw new Error("Stored CMS tags are invalid");
-		}
-
-		for (const tagId of tagIds) {
+		for (const tagId of articleTags) {
 			const count = tags.get(tagId) ?? {
 				total: 0,
 				guideNews: 0,
@@ -109,7 +108,7 @@ async function loadUsage(env: Env): Promise<TaxonomyUsage> {
 		}
 	}
 
-	return { categories, tags };
+	return { categories, tags, tagsComplete };
 }
 
 function requireEditorScope(
@@ -154,9 +153,10 @@ async function taxonomyResponseData(
 	env: Env,
 	taxonomy: CmsTaxonomy,
 	isEditor: boolean,
+	usage?: TaxonomyUsage,
 ) {
-	const usage = await loadUsage(env);
-	const counted = countUsage(taxonomy, usage);
+	const resolvedUsage = usage ?? await loadUsage(env);
+	const counted = countUsage(taxonomy, resolvedUsage);
 
 	return {
 		categories: isEditor
@@ -173,9 +173,10 @@ async function respondWithTaxonomy(
 	taxonomy: CmsTaxonomy,
 	isEditor: boolean,
 	status = 200,
+usage?: TaxonomyUsage,
 ): Promise<Response> {
 	return successResponse(
-		await taxonomyResponseData(env, taxonomy, isEditor),
+		await taxonomyResponseData(env, taxonomy, isEditor, usage),
 		status,
 	);
 }
@@ -466,6 +467,7 @@ export const onRequestPost = withCmsApi(
 				}
 
 				const id = crypto.randomUUID();
+				const usage = await loadUsage(env);
 
 				await db.batch([
 					db.prepare(`
@@ -506,13 +508,22 @@ export const onRequestPost = withCmsApi(
 					),
 				]);
 
-				const updated = await loadCmsTaxonomy(db);
+				const updated: CmsTaxonomy = {
+					...taxonomy,
+					categories: [...taxonomy.categories, {
+						id,
+						version: 1,
+						type,
+						...fields,
+					}],
+				};
 
 				return await respondWithTaxonomy(
 					env,
 					updated,
 					user.role === "editor",
 					201,
+					usage,
 				);
 			}
 
@@ -537,6 +548,7 @@ export const onRequestPost = withCmsApi(
 			}
 
 			const id = crypto.randomUUID();
+			const usage = await loadUsage(env);
 
 			await db.batch([
 				db.prepare(`
@@ -568,13 +580,21 @@ export const onRequestPost = withCmsApi(
 				),
 			]);
 
-			const updated = await loadCmsTaxonomy(db);
+			const updated: CmsTaxonomy = {
+				...taxonomy,
+				tags: [...taxonomy.tags, {
+					id,
+					version: 1,
+					...fields,
+				}],
+			};
 
 			return await respondWithTaxonomy(
 				env,
 				updated,
 				user.role === "editor",
 				201,
+				usage,
 			);
 		} catch (error) {
 			if (isUniqueConstraintError(error)) {
@@ -608,6 +628,8 @@ export const onRequestPatch = withCmsApi(
 			}
 
 			const taxonomy = await loadCmsTaxonomy(db);
+			let updatedTaxonomy: CmsTaxonomy;
+			let responseUsage: TaxonomyUsage;
 
 			if (body.kind === "category") {
 				if (
@@ -695,6 +717,8 @@ export const onRequestPatch = withCmsApi(
 					);
 				}
 
+				responseUsage = await loadUsage(env);
+
 				if (
 					current.slug === fields.slug &&
 					current.name === fields.name &&
@@ -722,6 +746,8 @@ export const onRequestPatch = withCmsApi(
 						env,
 						taxonomy,
 						user.role === "editor",
+						200,
+						responseUsage,
 					);
 				}
 
@@ -781,6 +807,15 @@ export const onRequestPatch = withCmsApi(
 						409,
 					);
 				}
+
+				updatedTaxonomy = {
+					...taxonomy,
+					categories: taxonomy.categories.map((category) =>
+						category.id === current.id
+							? { ...category, ...fields, version: current.version + 1 }
+							: category,
+					),
+				};
 			} else {
 				if (
 					!hasOnlyKeys(body, [
@@ -822,6 +857,12 @@ export const onRequestPatch = withCmsApi(
 				}
 
 				const usage = await loadUsage(env);
+				if (user.role === "editor" && !usage.tagsComplete) {
+					return errorResponse(
+						"既存記事のタグ形式が不正なため、使用状況を確認できずタグを編集できません。記事データを修正してから再試行してください。",
+						409,
+					);
+				}
 
 				if (
 					user.role === "editor" &&
@@ -879,6 +920,8 @@ export const onRequestPatch = withCmsApi(
 						env,
 						taxonomy,
 						user.role === "editor",
+						200,
+						usage,
 					);
 				}
 
@@ -931,14 +974,24 @@ export const onRequestPatch = withCmsApi(
 						409,
 					);
 				}
-			}
 
-			const updated = await loadCmsTaxonomy(db);
+				responseUsage = usage;
+				updatedTaxonomy = {
+					...taxonomy,
+					tags: taxonomy.tags.map((tag) =>
+						tag.id === current.id
+							? { ...tag, ...fields, version: current.version + 1 }
+							: tag,
+					),
+				};
+			}
 
 			return await respondWithTaxonomy(
 				env,
-				updated,
+				updatedTaxonomy,
 				user.role === "editor",
+				200,
+				responseUsage,
 			);
 		} catch (error) {
 			if (isUniqueConstraintError(error)) {
@@ -972,6 +1025,13 @@ export const onRequestDelete = withCmsApi(
 
 			const taxonomy = await loadCmsTaxonomy(db);
 			const usage = await loadUsage(env);
+
+			if (body.kind === "tag" && !usage.tagsComplete) {
+				return errorResponse(
+					"既存記事のタグ形式が不正なため、使用状況を確認できずタグを削除できません。記事データを修正してから再試行してください。",
+					409,
+				);
+			}
 
 			if (body.kind === "category") {
 				const category = taxonomy.categories.find(
