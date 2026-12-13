@@ -74,6 +74,8 @@ yuruport CMSのカテゴリー・タグ管理は `/admin/cms/taxonomy/` から�
 
 リクエストには同一Originの `Origin`、ログインCookie、`Idempotency-Key` ヘッダー（8〜128文字）と、JSON本文の `expected_version` が必要です。有効な編集ロックの `lock_token` は初回snapshot作成時の証明に限り、保存済みsnapshotの再試行では不要かつ比較対象外です。同じキー・記事・actor・versionでの再試行は保存済みスナップショットを返します。キーを異なる記事・actor・versionに再利用すると `409` を返します。初回作成は `201`、再試行は `200` です。
 
+`GET /api/cms/articles/{id}/snapshot` は最新operationの状態を返し、`operation_id` query parameterを指定するとそのoperationを取得します。公開状態の確認に利用し、snapshot本文は返しません。Wikiは `awaiting_review` がPR作成済み・マージ待ち、`succeeded` がPRマージとmain反映の確認完了を示します。
+
 公開パスは `cms_articles.public_path` と、別記事のsnapshot operationに保存された `snapshot_json.public_path` の両方を照合して予約します。同一記事自身の公開パスは再公開時に除外します。`failed` と `canceled` 以外のsnapshot operationは予約を保持します。operationと監査ログのbatchが失敗した場合、予約も残りません。
 
 Guideのサーバー情報は既存 `DB` からsnapshot作成時に取得し、CMS_DBのsnapshotへ固定します。CMS_DBと既存DBをまたぐtransactionはできないため完全な原子的一貫性は保証できません。取得後、CMS_DB保存前に再取得して変更を検出しますが、その最終確認からCMS_DBへの保存までの短い競合窓は残ります。

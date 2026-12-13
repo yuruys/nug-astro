@@ -38,6 +38,24 @@ interface OperationRow {
 	snapshot_json: string | null;
 	snapshot_hash: string | null;
 	created_at: string;
+	updated_at?: string;
+	pull_request_number?: number | null;
+	pull_request_url?: string | null;
+	last_error?: string | null;
+	completed_at?: string | null;
+}
+
+interface OperationStatusRow {
+	id: string;
+	status: string;
+	expected_version: number | null;
+	expected_revision_number: number | null;
+	pull_request_number: number | null;
+	pull_request_url: string | null;
+	last_error: string | null;
+	created_at: string;
+	updated_at: string;
+	completed_at: string | null;
 }
 
 interface D1ExecResult {
@@ -543,4 +561,54 @@ async function createSnapshot(
 export const onRequestPost = withCmsApi(
 	{},
 	async (context, user) => createSnapshot(context, user),
+);
+
+export const onRequestGet = withCmsApi(
+	{ csrf: false },
+	async ({ params, request, env }, user) => {
+		const articleId = getArticleId(params.id);
+		if (!articleId || !isValidArticleId(articleId)) {
+			return errorResponse("記事IDが不正です。", 400);
+		}
+
+		const db = getCmsDatabase(env);
+		const authorized = await getAuthorizedArticle(db, articleId, user);
+		if (isResponse(authorized)) {
+			return authorized;
+		}
+
+		const operationId = new URL(request.url).searchParams.get("operation_id");
+		let operation: OperationStatusRow | null;
+		if (operationId) {
+			operation = await db.prepare(`
+				SELECT
+					id, status, expected_version, expected_revision_number,
+					pull_request_number, pull_request_url, last_error,
+					created_at, updated_at, completed_at
+				FROM cms_operations
+				WHERE id = ?
+					AND target_id = ?
+					AND type = 'publish_snapshot'
+				LIMIT 1
+			`).bind(operationId, articleId).first<OperationStatusRow>();
+		} else {
+			operation = await db.prepare(`
+				SELECT
+					id, status, expected_version, expected_revision_number,
+					pull_request_number, pull_request_url, last_error,
+					created_at, updated_at, completed_at
+				FROM cms_operations
+				WHERE target_id = ?
+					AND type = 'publish_snapshot'
+				ORDER BY created_at DESC, rowid DESC
+				LIMIT 1
+			`).bind(articleId).first<OperationStatusRow>();
+		}
+
+		if (!operation) {
+			return successResponse({ operation: null });
+		}
+
+		return successResponse({ operation });
+	},
 );

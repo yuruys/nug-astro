@@ -72,6 +72,33 @@ interface ArticleDetail {
 	draft: Draft;
 }
 
+type PublicationOperationStatus =
+	| "queued"
+	| "validating"
+	| "preparing"
+	| "github_processing"
+	| "awaiting_review"
+	| "merging"
+	| "deploying"
+	| "finalizing"
+	| "succeeded"
+	| "failed"
+	| "canceled"
+	| "needs_attention";
+
+interface PublicationOperation {
+	id: string;
+	status: PublicationOperationStatus;
+	expected_version: number | null;
+	expected_revision_number: number | null;
+	pull_request_number?: number | null;
+	pull_request_url?: string | null;
+	last_error?: string | null;
+	created_at: string;
+	updated_at?: string;
+	completed_at?: string | null;
+}
+
 interface FormValues {
 	type: ArticleType;
 	slug: string;
@@ -306,6 +333,70 @@ function formatListDate(value: string | null): string {
 	return formatUpdatedAt(value);
 }
 
+function isTerminalPublicationStatus(status: PublicationOperationStatus): boolean {
+	return status === "succeeded" || status === "failed" || status === "canceled";
+}
+
+function isPublicationOperation(value: unknown): value is PublicationOperation {
+	if (!isRecord(value)) return false;
+	const status = value.status;
+	return typeof value.id === "string" &&
+		(
+			status === "queued" ||
+			status === "validating" ||
+			status === "preparing" ||
+			status === "github_processing" ||
+			status === "awaiting_review" ||
+			status === "merging" ||
+			status === "deploying" ||
+			status === "finalizing" ||
+			status === "succeeded" ||
+			status === "failed" ||
+			status === "canceled" ||
+			status === "needs_attention"
+		) &&
+		(value.expected_version === null || Number.isSafeInteger(value.expected_version)) &&
+		(value.expected_revision_number === null || Number.isSafeInteger(value.expected_revision_number)) &&
+		(value.pull_request_number === undefined || value.pull_request_number === null || Number.isSafeInteger(value.pull_request_number)) &&
+		(value.pull_request_url === undefined || value.pull_request_url === null || typeof value.pull_request_url === "string") &&
+		(value.last_error === undefined || value.last_error === null || typeof value.last_error === "string") &&
+		typeof value.created_at === "string" &&
+		(value.updated_at === undefined || typeof value.updated_at === "string") &&
+		(value.completed_at === undefined || value.completed_at === null || typeof value.completed_at === "string");
+}
+
+function publicationStatusLabel(
+	operation: PublicationOperation,
+	type: ArticleType,
+): string {
+	switch (operation.status) {
+		case "queued":
+			return "公開処理待ち";
+		case "validating":
+			return "公開データを検証中";
+		case "preparing":
+			return "公開準備中";
+		case "github_processing":
+			return type === "wiki" ? "Pull Requestを作成中" : "GitHub mainへ反映中";
+		case "awaiting_review":
+			return "Pull Request作成済み・マージ待ち";
+		case "merging":
+			return "Pull Requestのマージを確認中";
+		case "deploying":
+			return "サイトへの反映を確認中";
+		case "finalizing":
+			return "公開状態を確定中";
+		case "succeeded":
+			return type === "wiki" ? "サイト公開完了（PRマージ済み）" : "GitHub mainへの反映完了";
+		case "failed":
+			return "公開処理に失敗しました";
+		case "canceled":
+			return "公開処理はキャンセルされました";
+		case "needs_attention":
+			return "公開状態の確認・再試行待ち";
+	}
+}
+
 async function fetchCmsRole(signal: AbortSignal): Promise<CmsRole | null> {
 	const response = await fetch("/me", { credentials: "same-origin", signal });
 	if (!response.ok) {
@@ -439,6 +530,11 @@ export default function CmsAdmin({
 	);
 	const [dirty, setDirty] = useState(false);
 	const [saving, setSaving] = useState(false);
+	const [publishing, setPublishing] = useState(false);
+	const [publication, setPublication] = useState<PublicationOperation | null>(null);
+	const [publicationLoading, setPublicationLoading] = useState(false);
+	const [publicationLoadError, setPublicationLoadError] = useState("");
+	const [publishError, setPublishError] = useState("");
 	const [settingsOpen, setSettingsOpen] = useState(true);
 	const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -458,6 +554,12 @@ export default function CmsAdmin({
 	const baselineRef = useRef("");
 	const saveStateRef = useRef(saveState);
 	const savingRef = useRef(false);
+	const publishingRef = useRef(false);
+	const publishKeyRef = useRef<{
+		articleId: string;
+		version: number;
+		key: string;
+	} | null>(null);
 	const readyRef = useRef(false);
 	const activeIdRef = useRef(activeArticleId);
 
@@ -897,6 +999,102 @@ export default function CmsAdmin({
 	}, [mode, routeArticleId, roleLoading, role, roleError]);
 
 	useEffect(() => {
+		if (
+			mode !== "edit" ||
+			!activeArticleId ||
+			!loaded ||
+			roleLoading ||
+			(role !== "admin" && role !== "editor")
+		) {
+			return;
+		}
+
+		const controller = new AbortController();
+		setPublicationLoading(true);
+		setPublicationLoadError("");
+		requestApi<{ operation: PublicationOperation | null }>(
+			`/api/cms/articles/${encodeURIComponent(activeArticleId)}/snapshot`,
+			{ signal: controller.signal },
+		).then(({ operation }) => {
+			if (operation !== null && !isPublicationOperation(operation)) {
+				throw new Error("公開状態の応答形式が不正です。");
+			}
+			setPublication(operation);
+		}).catch((error: unknown) => {
+			if (controller.signal.aborted) return;
+			setPublicationLoadError(getErrorMessage(error));
+		}).finally(() => {
+			if (!controller.signal.aborted) setPublicationLoading(false);
+		});
+
+		return () => controller.abort();
+	}, [mode, activeArticleId, loaded, role, roleLoading]);
+
+	useEffect(() => {
+		if (
+			!activeArticleId ||
+			!publication ||
+			isTerminalPublicationStatus(publication.status)
+		) {
+			return;
+		}
+
+		const operationId = publication.id;
+		const controller = new AbortController();
+		let cancelled = false;
+		let timer: number | null = null;
+		const poll = async () => {
+			let nextDelay = 5000;
+			let keepPolling = true;
+			try {
+				const result = await requestApi<{ operation: PublicationOperation | null }>(
+					`/api/cms/articles/${encodeURIComponent(activeArticleId)}/snapshot?operation_id=${encodeURIComponent(operationId)}`,
+					{ signal: controller.signal },
+				);
+				if (!result.operation || !isPublicationOperation(result.operation)) {
+					throw new Error("公開状態を取得できませんでした。");
+				}
+				if (cancelled) return;
+
+				const currentPublishKey = publishKeyRef.current;
+				if (
+					(result.operation.status === "failed" || result.operation.status === "canceled") &&
+					currentPublishKey?.articleId === activeArticleId &&
+					currentPublishKey.version === result.operation.expected_version
+				) {
+					publishKeyRef.current = null;
+				}
+				setPublication(result.operation);
+				setPublicationLoadError("");
+				keepPolling = !isTerminalPublicationStatus(result.operation.status);
+				if (
+					result.operation.status === "awaiting_review" ||
+					result.operation.status === "needs_attention" ||
+					result.operation.status === "deploying"
+				) {
+					nextDelay = 15000;
+				} else {
+					nextDelay = 2000;
+				}
+			} catch (error) {
+				if (cancelled || controller.signal.aborted) return;
+				setPublicationLoadError(getErrorMessage(error));
+			}
+
+			if (!cancelled && keepPolling) {
+				timer = window.setTimeout(() => void poll(), nextDelay);
+			}
+		};
+
+		timer = window.setTimeout(() => void poll(), 2000);
+		return () => {
+			cancelled = true;
+			controller.abort();
+			if (timer !== null) window.clearTimeout(timer);
+		};
+	}, [activeArticleId, publication?.id, publication?.status]);
+
+	useEffect(() => {
 		if (!dirty) return;
 
 		const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
@@ -973,13 +1171,13 @@ export default function CmsAdmin({
 		}
 	};
 
-	const saveArticle = async () => {
+	const saveArticle = async (): Promise<{ articleId: string; version: number } | null> => {
 		if (
 			savingRef.current ||
 			!editorReady ||
 			saveStateRef.current === "conflict"
 		) {
-			return;
+			return null;
 		}
 
 		const currentId = activeIdRef.current;
@@ -990,7 +1188,7 @@ export default function CmsAdmin({
 		if (currentId && (!lockReady || !lockTokenRef.current)) {
 			setSaveError("編集ロックを取得できていません。ロックを取得してから保存してください。");
 			changeSaveState("locked");
-			return;
+			return null;
 		}
 
 		if (
@@ -999,13 +1197,13 @@ export default function CmsAdmin({
 		) {
 			setSaveError("スラッグは半角英小文字・数字・ハイフンで入力してください。");
 			changeSaveState("failed");
-			return;
+			return null;
 		}
 
 		if (currentForm.slug.length > 120) {
 			setSaveError("スラッグは120文字以内で入力してください。");
 			changeSaveState("failed");
-			return;
+			return null;
 		}
 
 		const tags = currentForm.tags;
@@ -1013,13 +1211,13 @@ export default function CmsAdmin({
 		if (tags.length > 10) {
 			setSaveError("タグは1記事につき10個まで選択できます。");
 			changeSaveState("failed");
-			return;
+			return null;
 		}
 
 		if (tags.some((tag) => tag.length > 100)) {
 			setSaveError("タグIDまたは既存タグ値が不正です。");
 			changeSaveState("failed");
-			return;
+			return null;
 		}
 
 		const tagValue = tags;
@@ -1065,6 +1263,8 @@ export default function CmsAdmin({
 		changeSaveState("saving");
 
 		try {
+			let savedArticleId = currentId;
+			let savedVersion = version;
 			if (currentId) {
 				const result = await requestApi<{ version: number }>(
 					`/api/cms/articles/${encodeURIComponent(currentId)}`,
@@ -1078,6 +1278,7 @@ export default function CmsAdmin({
 					throw new Error("保存応答のversionが不正です。");
 				}
 
+				savedVersion = result.version;
 				setVersion(result.version);
 				baselineRef.current = requestSnapshot;
 
@@ -1106,6 +1307,8 @@ export default function CmsAdmin({
 				}
 
 				const createdId = result.article.id;
+				savedArticleId = createdId;
+				savedVersion = result.draft.version;
 
 				activeIdRef.current = createdId;
 				setActiveArticleId(createdId);
@@ -1132,6 +1335,7 @@ export default function CmsAdmin({
 
 				setSaveError("");
 			}
+			return { articleId: savedArticleId, version: savedVersion };
 		} catch (error) {
 			const message = getErrorMessage(error);
 
@@ -1153,9 +1357,125 @@ export default function CmsAdmin({
 			} else {
 				changeSaveState("failed");
 			}
+			return null;
 		} finally {
 			savingRef.current = false;
 			setSaving(false);
+		}
+	};
+
+	const publishArticle = async () => {
+		if (publishingRef.current || savingRef.current || !editorReady) return;
+
+		publishingRef.current = true;
+		setPublishing(true);
+		setPublishError("");
+
+		try {
+			let articleId = activeIdRef.current;
+			let expectedVersion = version;
+			const needsSave =
+				!articleId ||
+				baselineRef.current === "" ||
+				snapshot(formRef.current, contentRef.current) !== baselineRef.current;
+
+			if (needsSave) {
+				const saved = await saveArticle();
+				if (!saved) {
+					throw new Error("公開前の保存に失敗しました。上の保存エラーを確認してください。");
+				}
+				articleId = saved.articleId;
+				expectedVersion = saved.version;
+			}
+
+			if (!articleId) {
+				throw new Error("記事IDがありません。記事を保存してから再試行してください。");
+			}
+
+			const lockDeadline = Date.now() + 10000;
+			let lockToken = lockTokenRef.current;
+			while (!lockToken && Date.now() < lockDeadline) {
+				if (activeIdRef.current !== articleId) {
+					throw new Error("編集中の記事が切り替わりました。ページを再読み込みしてください。");
+				}
+				await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+				lockToken = lockTokenRef.current;
+			}
+			if (!lockToken) {
+				throw new Error("有効な編集ロックを取得できません。ロックを再取得してから再試行してください。");
+			}
+
+			let idempotency = publishKeyRef.current;
+			if (
+				!idempotency ||
+				idempotency.articleId !== articleId ||
+				idempotency.version !== expectedVersion
+			) {
+				idempotency = {
+					articleId,
+					version: expectedVersion,
+					key: crypto.randomUUID(),
+				};
+				publishKeyRef.current = idempotency;
+			}
+
+			const result = await requestApi<{ operation: PublicationOperation }>(
+				`/api/cms/articles/${encodeURIComponent(articleId)}/snapshot`,
+				{
+					method: "POST",
+					headers: { "Idempotency-Key": idempotency.key },
+					body: JSON.stringify({
+						expected_version: expectedVersion,
+						lock_token: lockToken,
+					}),
+				},
+			);
+			if (!isPublicationOperation(result.operation)) {
+				throw new Error("公開要求の応答形式が不正です。");
+			}
+			if (
+				(result.operation.status === "failed" || result.operation.status === "canceled") &&
+				publishKeyRef.current?.key === idempotency.key
+			) {
+				publishKeyRef.current = null;
+			}
+			setPublication(result.operation);
+			setPublicationLoadError("");
+		} catch (error) {
+			const message = getErrorMessage(error);
+			setPublishError(
+				error instanceof TypeError
+					? `${message} 公開要求が登録済みの可能性があるため、再試行時は同じ記事・versionで送信します。`
+					: message,
+			);
+		} finally {
+			publishingRef.current = false;
+			setPublishing(false);
+		}
+	};
+
+	const refreshPublicationStatus = async () => {
+		const articleId = activeIdRef.current;
+		if (!articleId || publicationLoading) return;
+
+		setPublicationLoading(true);
+		setPublicationLoadError("");
+		try {
+			const operationId = publication?.id;
+			const query = operationId
+				? `?operation_id=${encodeURIComponent(operationId)}`
+				: "";
+			const result = await requestApi<{ operation: PublicationOperation | null }>(
+				`/api/cms/articles/${encodeURIComponent(articleId)}/snapshot${query}`,
+			);
+			if (result.operation !== null && !isPublicationOperation(result.operation)) {
+				throw new Error("公開状態の応答形式が不正です。");
+			}
+			setPublication(result.operation);
+		} catch (error) {
+			setPublicationLoadError(getErrorMessage(error));
+		} finally {
+			setPublicationLoading(false);
 		}
 	};
 
@@ -1292,15 +1612,37 @@ export default function CmsAdmin({
 		)
 		.sort((left, right) => left.name.localeCompare(right.name, "ja"));
 
+	const hasUnsavedChanges =
+		!activeIdRef.current ||
+		baselineRef.current === "" ||
+		snapshot(formRef.current, contentRef.current) !== baselineRef.current;
+	const publicationInProgress = publication !== null &&
+		!isTerminalPublicationStatus(publication.status);
 	const canSave =
 		editorReady &&
 		!saving &&
+		!publishing &&
+		!publicationInProgress &&
 		!taxonomyLoading &&
 		!taxonomyError &&
 		saveState !== "conflict" &&
 		saveState !== "locked" &&
 		saveState !== "loading" &&
 		(!activeArticleId || lockReady);
+	const publicationAlreadySucceeded = publication?.status === "succeeded" &&
+		publication.expected_version === version &&
+		!hasUnsavedChanges;
+	const canPublish =
+		canSave &&
+		!publishing &&
+		!publicationLoading &&
+		!publicationInProgress &&
+		!publicationAlreadySucceeded;
+	const publishButtonLabel = publishing
+		? "公開要求中…"
+		: currentType === "wiki"
+			? hasUnsavedChanges ? "保存してPR作成" : "Pull Requestを作成"
+			: hasUnsavedChanges ? "保存して公開" : "公開";
 
 	if (mode === "dashboard") {
 		return (
@@ -1700,10 +2042,65 @@ export default function CmsAdmin({
 						>
 							{saving ? <><span className="cms-button-spinner" aria-hidden="true" />保存中</> : createMode ? "記事を作成" : "保存"}
 						</button>
+						<button
+							className="cms-secondary-button"
+							type="button"
+							onClick={publishArticle}
+							disabled={!canPublish}
+						>
+							{publishButtonLabel}
+						</button>
 					</div>
 				</header>
 
 				<main className="cms-editor-page">
+					{publishError && (
+						<div className="cms-alert cms-alert-error" role="alert">
+							<strong>公開要求に失敗しました</strong>
+							<span>{publishError}</span>
+						</div>
+					)}
+					{publicationLoadError && (
+						<div className="cms-alert cms-alert-warning" role="alert">
+							<strong>公開状態を更新できません</strong>
+							<span>{publicationLoadError}</span>
+							<button
+								type="button"
+								className="cms-inline-button"
+								onClick={() => void refreshPublicationStatus()}
+								disabled={publicationLoading}
+							>
+								{publicationLoading ? "確認中…" : "状態を再確認"}
+							</button>
+						</div>
+					)}
+					{publication && (
+						<div
+							className={`cms-alert ${publication.status === "failed" || publication.status === "needs_attention" ? "cms-alert-warning" : ""}`}
+							role="status"
+							aria-live="polite"
+						>
+							<strong>
+								{publicationStatusLabel(publication, currentType)}
+								{publication.expected_revision_number
+									? `（revision ${publication.expected_revision_number}）`
+									: ""}
+							</strong>
+							{currentType === "wiki" && publication.status === "awaiting_review" && (
+								<span>Pull Requestは作成済みです。mainへのマージ後にサイト公開が完了します。</span>
+							)}
+							{currentType === "wiki" && publication.status === "succeeded" && (
+								<span>Pull Requestのマージとmain上の公開データを確認しました。</span>
+							)}
+							{publication.pull_request_url && (
+								<a href={publication.pull_request_url} target="_blank" rel="noreferrer">
+									Pull Request #{publication.pull_request_number ?? ""}
+								</a>
+							)}
+							{publication.last_error && <span>{publication.last_error}</span>}
+							<span>最終更新：{formatUpdatedAt(publication.updated_at)}</span>
+						</div>
+					)}
 					{taxonomyError && (
 						<div className="cms-alert cms-alert-error" role="alert">
 							<strong>カテゴリー・タグを読み込めませんでした</strong><span>{taxonomyError}</span>

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { onRequestPost } from "./snapshot.ts";
+import { onRequestGet, onRequestPost } from "./snapshot.ts";
 
 const ARTICLE_ID = "6d18521a-ecb7-4a14-9df5-8d256f4c8649";
 const USER_ID = "7d18521a-ecb7-4a14-9df5-8d256f4c8649";
@@ -171,6 +171,8 @@ async function createEnvironment({
 			idempotency_key TEXT NOT NULL UNIQUE,
 			snapshot_json TEXT, snapshot_hash TEXT, expected_version INTEGER,
 			expected_revision_number INTEGER,
+			pull_request_number INTEGER, pull_request_url TEXT, last_error TEXT,
+			completed_at TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		);
@@ -267,6 +269,26 @@ async function post(env, options) {
 	return onRequestPost(requestContext(env, options));
 }
 
+function statusRequestContext(env, {
+	articleId = ARTICLE_ID,
+	operationId,
+	sessionId = SESSION_ID,
+} = {}) {
+	const url = new URL(`https://example.test/api/cms/articles/${articleId}/snapshot`);
+	if (operationId) url.searchParams.set("operation_id", operationId);
+	return {
+		request: new Request(url, {
+			headers: { Cookie: `nug_session=${sessionId}` },
+		}),
+		env,
+		params: { id: articleId },
+	};
+}
+
+async function getStatus(env, options) {
+	return onRequestGet(statusRequestContext(env, options));
+}
+
 async function readJson(response) {
 	return response.json();
 }
@@ -359,6 +381,48 @@ test("resolves Guide server information from the existing DB binding", async () 
 	} finally {
 		cmsDb.close();
 		authDb.close();
+	}
+});
+
+test("returns only the authorized article's publication status and Wiki PR details", async () => {
+	const { env, cmsDb } = await createEnvironment();
+	try {
+		const created = await readJson(await post(env));
+		const operationId = created.data.operation.id;
+		const latest = await readJson(await getStatus(env));
+		assert.equal(latest.data.operation.id, operationId);
+		assert.equal(latest.data.operation.status, "queued");
+
+		cmsDb.sqlite.prepare(`
+			UPDATE cms_operations
+			SET status = 'awaiting_review',
+				pull_request_number = 42,
+				pull_request_url = 'https://github.com/example/repo/pull/42'
+			WHERE id = ?
+		`).run(operationId);
+
+		const response = await getStatus(env, { operationId });
+		const body = await readJson(response);
+		assert.equal(response.status, 200);
+		assert.equal(body.data.operation.id, operationId);
+		assert.equal(body.data.operation.status, "awaiting_review");
+		assert.equal(body.data.operation.pull_request_number, 42);
+		assert.equal(body.data.operation.pull_request_url, "https://github.com/example/repo/pull/42");
+		assert.equal("snapshot_json" in body.data.operation, false);
+	} finally {
+		cmsDb.close();
+		env.DB.close();
+	}
+});
+
+test("denies publication status reads for article types the user cannot manage", async () => {
+	const { env, cmsDb } = await createEnvironment({ type: "guide", role: "editor" });
+	try {
+		const response = await getStatus(env);
+		assert.equal(response.status, 403);
+	} finally {
+		cmsDb.close();
+		env.DB.close();
 	}
 });
 
