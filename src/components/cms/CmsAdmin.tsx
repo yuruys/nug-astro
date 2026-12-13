@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import "@mantine/core/styles.css";
 import "@blocknote/mantine/style.css";
 import "../../styles/cms-admin.css";
+import CmsLayout from "./CmsLayout";
 
 const cmsSchema = BlockNoteSchema.create();
 type CmsBlock = PartialBlock;
@@ -514,6 +515,10 @@ export default function CmsAdmin({
 		total_pages: 0,
 	});
 	const [reloadCount, setReloadCount] = useState(0);
+	const [dashboardArticles, setDashboardArticles] = useState<Article[]>([]);
+	const [dashboardLoading, setDashboardLoading] = useState(mode === "dashboard");
+	const [dashboardError, setDashboardError] = useState("");
+	const [githubStates, setGithubStates] = useState<Record<string, PublicationOperationStatus | "none" | "error">>({});
 
 	const [activeArticleId, setActiveArticleId] = useState(routeArticleId);
 	const [article, setArticle] = useState<Article | null>(null);
@@ -848,6 +853,49 @@ export default function CmsAdmin({
 
 		return () => controller.abort();
 	}, [mode]);
+
+	useEffect(() => {
+		if (mode !== "dashboard" || roleLoading || (role !== "admin" && role !== "editor")) return;
+		const controller = new AbortController();
+		setDashboardLoading(true);
+		setDashboardError("");
+		const types: ArticleType[] = role === "admin" ? ["guide", "news", "wiki"] : ["wiki"];
+		void Promise.all(types.map(async (type) => {
+			const params = new URLSearchParams({
+				type,
+				page: "1",
+				page_size: "5",
+				sort: "updated_at:desc",
+			});
+			return requestApi<ApiArticleList>(`/api/cms/articles?${params}`, { signal: controller.signal });
+		})).then(async (results) => {
+			if (controller.signal.aborted) return;
+			const recent = results
+				.flatMap((result) => result.articles)
+				.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
+			setDashboardArticles(recent.slice(0, 8));
+
+			const states: Record<string, PublicationOperationStatus | "none" | "error"> = {};
+			await Promise.all(recent.slice(0, 8).map(async (article) => {
+				try {
+					const result = await requestApi<{ operation: PublicationOperation | null }>(
+						`/api/cms/articles/${encodeURIComponent(article.id)}/snapshot`,
+						{ signal: controller.signal },
+					);
+					states[article.id] = result.operation ? result.operation.status : "none";
+				} catch {
+					if (!controller.signal.aborted) states[article.id] = "error";
+				}
+			}));
+			if (!controller.signal.aborted) setGithubStates(states);
+		}).catch((error: unknown) => {
+			if (!controller.signal.aborted) setDashboardError(getErrorMessage(error));
+		}).finally(() => {
+			if (!controller.signal.aborted) setDashboardLoading(false);
+		});
+
+		return () => controller.abort();
+	}, [mode, role, roleLoading]);
 
 	useEffect(() => {
 		if (
@@ -1326,7 +1374,7 @@ export default function CmsAdmin({
 				window.history.replaceState(
 					{},
 					"",
-					`/admin/cms/edit/?id=${encodeURIComponent(createdId)}`,
+					`/cms/edit/?id=${encodeURIComponent(createdId)}`,
 				);
 
 				changeSaveState(
@@ -1643,30 +1691,37 @@ export default function CmsAdmin({
 		: currentType === "wiki"
 			? hasUnsavedChanges ? "保存してPR作成" : "Pull Requestを作成"
 			: hasUnsavedChanges ? "保存して公開" : "公開";
+	const githubStateLabel = (articleId: string) => {
+		const state = githubStates[articleId];
+		if (!state) return "確認中";
+		if (state === "none") return "反映履歴なし";
+		if (state === "error") return "取得失敗";
+		return publicationStatusLabel(state);
+	};
 
 	if (mode === "dashboard") {
 		return (
 			<div className="cms-root">
 				<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
-					<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+					<a className="cms-brand" href="/cms/" aria-label="yuruport CMS">
 						<span className="cms-brand-mark">y</span>
 						<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
 					</a>
-					<a className="cms-nav-link cms-dashboard-link is-active" href="/admin/cms/" aria-current="page">
+					<a className="cms-nav-link cms-dashboard-link is-active" href="/cms/" aria-current="page">
 						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
 						<span>CMSホーム</span>
 					</a>
 					<p className="cms-nav-label">コンテンツ</p>
 					<nav className="cms-nav" aria-label="記事種別">
 						{availableTypes.map((item) => (
-							<a className="cms-nav-link" href={`/admin/cms/?type=${item.value}`} key={item.value}>
+							<a className="cms-nav-link" href={`/cms/?type=${item.value}`} key={item.value}>
 								<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
 								<span>{item.label}</span>
 							</a>
 						))}
 					</nav>
 					{(role === "admin" || role === "editor") && (
-						<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+						<a className="cms-nav-link" href="/cms/taxonomy/">
 							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
 						</a>
 					)}
@@ -1682,7 +1737,7 @@ export default function CmsAdmin({
 					<header className="cms-topbar">
 						<button className="cms-mobile-menu" type="button" aria-label="ナビゲーションを開閉" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>☰</button>
 						<div className="cms-breadcrumb"><span>CMS</span><span aria-hidden="true">/</span><strong>ホーム</strong></div>
-						<a className="cms-topbar-link" href="/admin/">管理ダッシュボード</a>
+						<a className="cms-topbar-link" href="/account/">アカウント</a>
 					</header>
 					<main className="cms-list-page cms-dashboard-page">
 						{roleLoading ? (
@@ -1718,18 +1773,50 @@ export default function CmsAdmin({
 											<h2>{item.short}記事</h2>
 											<p>{item.description}</p>
 											<div className="cms-dashboard-card-actions">
-												<a className="cms-secondary-button" href={`/admin/cms/?type=${item.value}`}>記事一覧</a>
-												<a className="cms-primary-button" href={`/admin/cms/new/?type=${item.value}`}>新しい記事</a>
+												<a className="cms-secondary-button" href={`/cms/?type=${item.value}`}>記事一覧</a>
+												<a className="cms-primary-button" href={`/cms/new/?type=${item.value}`}>新しい記事</a>
 											</div>
 										</section>
 									))}
-									<a className="cms-dashboard-card cms-taxonomy-dashboard-card" href="/admin/cms/taxonomy/">
+									{role === "admin" && <a className="cms-dashboard-card cms-taxonomy-dashboard-card" href="/cms/taxonomy/">
 										<div className="cms-dashboard-card-heading"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span className="cms-eyebrow">TAXONOMY</span></div>
 										<h2>カテゴリー・タグ</h2>
 										<p>記事で再利用するカテゴリーとタグを管理します。</p>
 										<span className="cms-secondary-button">設定を開く</span>
-									</a>
+									</a>}
 								</div>
+								<section className="cms-dashboard-updates" aria-labelledby="cms-recent-updates">
+									<div className="cms-dashboard-updates-heading">
+										<div>
+											<p className="cms-eyebrow">RECENT UPDATES</p>
+											<h2 id="cms-recent-updates">最近の更新情報</h2>
+										</div>
+										{role === "editor" && <a className="cms-primary-button" href="/cms/new/?type=wiki">Wikiを新規作成</a>}
+									</div>
+									{dashboardLoading ? (
+										<div className="cms-empty-state" role="status"><span className="cms-spinner" aria-hidden="true" />更新情報を読み込んでいます…</div>
+									) : dashboardError ? (
+										<div className="cms-alert cms-alert-error" role="alert">更新情報を取得できませんでした：{dashboardError}</div>
+									) : dashboardArticles.length === 0 ? (
+										<div className="cms-empty-state"><strong>更新情報はありません</strong></div>
+									) : (
+										<div className="cms-dashboard-update-list">
+											{dashboardArticles.map((article) => (
+												<a className="cms-dashboard-update" href={`/cms/edit/?id=${encodeURIComponent(article.id)}`} key={article.id}>
+													<span className={`cms-kind-label cms-kind-label-${article.type}`}>
+														{article.type === "guide" ? "Guide" : article.type === "news" ? "News" : "Wiki"}
+													</span>
+													<strong>{article.title?.trim() || "無題の記事"}</strong>
+													<span className={`cms-article-status cms-article-status-${article.status}`}>
+														公開：{article.status === "draft" ? "下書き" : article.status === "published" ? "公開済み" : "ゴミ箱"}
+													</span>
+													<span className="cms-dashboard-github">GitHub：{githubStateLabel(article.id)}</span>
+													<small>{formatListDate(article.updated_at ?? null)}</small>
+												</a>
+											))}
+										</div>
+									)}
+								</section>
 							</>
 						)}
 					</main>
@@ -1750,15 +1837,15 @@ export default function CmsAdmin({
 		return (
 			<div className="cms-root">
 				<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
-					<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+					<a className="cms-brand" href="/cms/" aria-label="yuruport CMS">
 						<span className="cms-brand-mark">y</span>
 						<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
 					</a>
-					<a className="cms-nav-link cms-dashboard-link" href="/admin/">
+					<a className="cms-nav-link cms-dashboard-link" href="/cms/">
 						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
 						<span>管理ダッシュボード</span>
 					</a>
-					<a className="cms-nav-link" href="/admin/cms/">
+					<a className="cms-nav-link" href="/cms/">
 						<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
 						<span>CMSホーム</span>
 					</a>
@@ -1768,7 +1855,7 @@ export default function CmsAdmin({
 							<a
 								key={item.value}
 								className={`cms-nav-link${activeType === item.value ? " is-active" : ""}`}
-								href={`/admin/cms/?type=${item.value}`}
+								href={`/cms/?type=${item.value}`}
 								aria-current={activeType === item.value ? "page" : undefined}
 							>
 								<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
@@ -1777,7 +1864,7 @@ export default function CmsAdmin({
 						))}
 					</nav>
 					{(role === "admin" || role === "editor") && (
-						<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+						<a className="cms-nav-link" href="/cms/taxonomy/">
 							<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
 						</a>
 					)}
@@ -1799,8 +1886,8 @@ export default function CmsAdmin({
 							aria-expanded={sidebarOpen}
 							onClick={() => setSidebarOpen((open) => !open)}
 						>☰</button>
-						<div className="cms-breadcrumb"><a href="/admin/cms/">CMS</a><span aria-hidden="true">/</span><strong>{activeTypeInfo.label}記事</strong></div>
-						<a className="cms-topbar-link" href="/admin/">管理ダッシュボード</a>
+						<div className="cms-breadcrumb"><a href="/cms/">CMS</a><span aria-hidden="true">/</span><strong>{activeTypeInfo.label}記事</strong></div>
+						<a className="cms-topbar-link" href="/account/">アカウント</a>
 					</header>
 					<main className="cms-list-page">
 						{roleLoading ? (
@@ -1824,13 +1911,13 @@ export default function CmsAdmin({
 										<h1>{activeTypeInfo.label}記事</h1>
 										<p>{activeTypeInfo.description}を管理します。</p>
 									</div>
-									<a className="cms-primary-button" href={`/admin/cms/new/?type=${activeType}`}>
+									<a className="cms-primary-button" href={`/cms/new/?type=${activeType}`}>
 										<span aria-hidden="true">＋</span> 新しい記事
 									</a>
 								</div>
 								<div className="cms-filter-row" aria-label="記事種別の切り替え">
 									{availableTypes.map((item) => (
-										<a key={item.value} className={`cms-filter-button${activeType === item.value ? " is-active" : ""}`} href={`/admin/cms/?type=${item.value}`} aria-current={activeType === item.value ? "page" : undefined}>
+										<a key={item.value} className={`cms-filter-button${activeType === item.value ? " is-active" : ""}`} href={`/cms/?type=${item.value}`} aria-current={activeType === item.value ? "page" : undefined}>
 											{item.label}
 										</a>
 									))}
@@ -1892,7 +1979,7 @@ export default function CmsAdmin({
 															<tr key={item.id}>
 																<td className="cms-table-article">
 																	<span className={`cms-kind-label cms-kind-label-${item.type}`}>{articleTypes.find((type) => type.value === item.type)?.label}</span>
-																	{item.status === "trash" ? <strong>{item.title?.trim() || "無題の記事"}</strong> : <a href={`/admin/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
+																	{item.status === "trash" ? <strong>{item.title?.trim() || "無題の記事"}</strong> : <a href={`/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
 																	<small>{item.slug}</small>
 																</td>
 																<td><span className={`cms-article-status cms-article-status-${item.status}`}>{statusLabel(item.status)}</span></td>
@@ -1912,7 +1999,7 @@ export default function CmsAdmin({
 															<span className={`cms-kind-label cms-kind-label-${item.type}`}>{articleTypes.find((type) => type.value === item.type)?.label}</span>
 															<span className={`cms-article-status cms-article-status-${item.status}`}>{statusLabel(item.status)}</span>
 														</div>
-														{item.status === "trash" ? <strong className="cms-card-title">{item.title?.trim() || "無題の記事"}</strong> : <a className="cms-card-title" href={`/admin/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
+														{item.status === "trash" ? <strong className="cms-card-title">{item.title?.trim() || "無題の記事"}</strong> : <a className="cms-card-title" href={`/cms/edit/?id=${encodeURIComponent(item.id)}`}>{item.title?.trim() || "無題の記事"}</a>}
 														<small className="cms-card-slug">{item.slug}</small>
 														<dl>
 															<div><dt>作成者</dt><dd title={item.author_id}>{item.author_id}</dd></div>
@@ -1968,7 +2055,7 @@ export default function CmsAdmin({
 							<div className="cms-error-symbol" aria-hidden="true">!</div>
 							<h1>記事を読み込めませんでした</h1>
 							<p role="alert">{loadingError}</p>
-							<a className="cms-secondary-button" href="/admin/cms/">記事一覧へ戻る</a>
+							<a className="cms-secondary-button" href="/cms/">記事一覧へ戻る</a>
 						</>
 					) : (
 						<>
@@ -1984,11 +2071,11 @@ export default function CmsAdmin({
 	return (
 		<div className="cms-root cms-editor-root">
 			<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
-				<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
+				<a className="cms-brand" href="/cms/" aria-label="yuruport CMS">
 					<span className="cms-brand-mark">y</span>
 					<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
 				</a>
-				<a className="cms-nav-link cms-dashboard-link" href="/admin/">
+				<a className="cms-nav-link cms-dashboard-link" href="/cms/">
 					<span className="cms-dashboard-icon" aria-hidden="true">⌂</span>
 					<span>管理ダッシュボード</span>
 				</a>
@@ -1998,7 +2085,7 @@ export default function CmsAdmin({
 						<a
 							key={item.value}
 							className={`cms-nav-link${currentType === item.value ? " is-active" : ""}`}
-							href={`/admin/cms/?type=${item.value}`}
+							href={`/cms/?type=${item.value}`}
 							aria-current={currentType === item.value ? "page" : undefined}
 						>
 							<span className={`cms-nav-icon cms-nav-icon-${item.value}`} aria-hidden="true" />
@@ -2006,7 +2093,7 @@ export default function CmsAdmin({
 						</a>
 					))}
 				</nav>
-				<a className="cms-nav-link" href="/admin/cms/taxonomy/">
+				<a className="cms-nav-link" href="/cms/taxonomy/">
 					<span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span>
 				</a>
 				<div className="cms-sidebar-footer">
@@ -2028,7 +2115,7 @@ export default function CmsAdmin({
 						onClick={() => setSidebarOpen((open) => !open)}
 					>☰</button>
 					<div className="cms-breadcrumb">
-						<a href={`/admin/cms/?type=${currentType}`}>{editorTypeInfo.label}</a>
+						<a href={`/cms/?type=${currentType}`}>{editorTypeInfo.label}</a>
 						<span aria-hidden="true">/</span>
 						<strong>{createMode ? "新規記事" : "編集"}</strong>
 					</div>
@@ -2267,7 +2354,7 @@ export default function CmsAdmin({
 										})}
 									</div>
 									<p className="cms-field-help">既存タグを再利用してください。最大10個まで選択できます。</p>
-									<a className="cms-inline-button" href="/admin/cms/taxonomy/">タグを管理</a>
+									<a className="cms-inline-button" href="/cms/taxonomy/">タグを管理</a>
 								</div>
 								<div className="cms-field">
 									<label htmlFor="cms-thumbnail">サムネイルURL</label>

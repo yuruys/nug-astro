@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 
 import "../../styles/cms-admin.css";
+import CmsLayout from "./CmsLayout";
 
 type ArticleType = "guide" | "news" | "wiki";
 type CmsRole = "user" | "editor" | "admin";
@@ -338,15 +339,23 @@ export default function CmsTaxonomy() {
 	if (roleLoading) {
 		return <div className="cms-root cms-loading-root"><div className="cms-loading-card"><span className="cms-spinner" aria-hidden="true" /><p role="status">CMSの利用権限を確認しています…</p></div></div>;
 	}
-	if (roleError || !role || role === "user") {
+	if (roleError || !role || role === "user" || role === "editor") {
 		return (
-			<div className="cms-root cms-loading-root">
-				<div className="cms-loading-card cms-access-state">
-					<h1>{roleError ? "ログイン状態を確認できませんでした" : "カテゴリー管理を利用できません"}</h1>
-					<p role={roleError ? "alert" : undefined}>{roleError || "CMSのカテゴリー・タグ管理には管理者またはWiki編集者の権限が必要です。"}</p>
-					<a className="cms-secondary-button" href="/admin/cms/">CMSホームへ戻る</a>
-				</div>
-			</div>
+			<CmsLayout
+				role={role}
+				active="taxonomy"
+				breadcrumb={<><a href="/cms/">CMS</a><span aria-hidden="true">/</span><strong>カテゴリー・タグ管理</strong></>}
+				sidebarOpen={sidebarOpen}
+				onSidebarOpenChange={setSidebarOpen}
+			>
+				<main className="cms-list-page">
+					<div className="cms-loading-card cms-access-state">
+						<h1>{roleError ? "ログイン状態を確認できませんでした" : "カテゴリー・タグ管理を利用できません"}</h1>
+						<p role={roleError ? "alert" : undefined}>{roleError || "この画面は管理者のみ利用できます。"}</p>
+						<a className="cms-secondary-button" href="/cms/">CMSホームへ戻る</a>
+					</div>
+				</main>
+			</CmsLayout>
 		);
 	}
 
@@ -356,31 +365,13 @@ export default function CmsTaxonomy() {
 		.sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "ja"));
 
 	return (
-		<div className="cms-root">
-			<aside className={`cms-sidebar${sidebarOpen ? " is-open" : ""}`}>
-				<a className="cms-brand" href="/admin/cms/" aria-label="yuruport CMS">
-					<span className="cms-brand-mark">y</span>
-					<span><strong>yuruport</strong><small>CONTENT STUDIO</small></span>
-				</a>
-				<a className="cms-nav-link cms-dashboard-link" href="/admin/cms/"><span className="cms-dashboard-icon" aria-hidden="true">⌂</span><span>CMSホーム</span></a>
-				<p className="cms-nav-label">コンテンツ</p>
-				<nav className="cms-nav" aria-label="CMS管理">
-					{(role === "admin" ? ["guide", "news", "wiki"] as ArticleType[] : ["wiki"] as ArticleType[]).map((type) => (
-						<a className="cms-nav-link" href={`/admin/cms/?type=${type}`} key={type}>
-							<span className={`cms-nav-icon cms-nav-icon-${type}`} aria-hidden="true" /><span>{typeNames[type]}</span>
-						</a>
-					))}
-					<a className="cms-nav-link is-active" href="/admin/cms/taxonomy/" aria-current="page"><span className="cms-taxonomy-nav-icon" aria-hidden="true">◇</span><span>カテゴリー・タグ</span></a>
-				</nav>
-				<div className="cms-sidebar-footer"><span className="cms-sidebar-footer-mark" aria-hidden="true">●</span><a className="cms-account-link" href="/account/"><span><strong>アカウント</strong><small>ユーザー情報を確認</small></span><span aria-hidden="true">↗</span></a></div>
-			</aside>
-
-			<div className="cms-main">
-				<header className="cms-topbar">
-					<button className="cms-mobile-menu" type="button" aria-label="ナビゲーションを開閉" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>☰</button>
-					<div className="cms-breadcrumb"><a href="/admin/cms/">CMS</a><span aria-hidden="true">/</span><strong>カテゴリー・タグ管理</strong></div>
-					<a className="cms-topbar-link" href="/admin/">管理ダッシュボード</a>
-				</header>
+		<CmsLayout
+			role={role}
+			active="taxonomy"
+			breadcrumb={<><a href="/cms/">CMS</a><span aria-hidden="true">/</span><strong>カテゴリー・タグ管理</strong></>}
+			sidebarOpen={sidebarOpen}
+			onSidebarOpenChange={setSidebarOpen}
+		>
 				<main className="cms-list-page cms-taxonomy-page">
 					<div className="cms-page-heading">
 						<div><p className="cms-eyebrow">TAXONOMY</p><h1>カテゴリー・タグ管理</h1><p>GitHub上のCMS用定義を管理します。使用数はCMS保存済み記事の下書きメタデータを集計し、使用中や子カテゴリーがある項目は削除できません。</p></div>
@@ -392,7 +383,7 @@ export default function CmsTaxonomy() {
 					<section className="cms-taxonomy-panel" aria-labelledby="cms-category-heading" aria-busy={loading}>
 						<div className="cms-taxonomy-panel-heading">
 							<div><p className="cms-eyebrow">CATEGORIES</p><h2 id="cms-category-heading">カテゴリー</h2></div>
-							{canManage || role === "editor" ? <button className="cms-primary-button" type="button" onClick={() => startCategoryEdit()} disabled={loading || busy}>＋ 新規カテゴリー</button> : null}
+							{canManage ? <button className="cms-primary-button" type="button" onClick={() => startCategoryEdit()} disabled={loading || busy}>＋ 新規カテゴリー</button> : null}
 						</div>
 						<div className="cms-filter-row cms-taxonomy-type-tabs" aria-label="カテゴリー種別">
 							{(role === "admin" ? ["guide", "news", "wiki"] as ArticleType[] : ["wiki"] as ArticleType[]).map((type) => (
@@ -405,10 +396,10 @@ export default function CmsTaxonomy() {
 							<div className="cms-category-tree">
 								{rootCategories.map((category) => (
 									<div className={`cms-category-tree-group${category.deletedAt ? " is-deleted" : ""}`} key={category.id}>
-										<CategoryRow category={category} canManage={canManage || role === "editor"} canDelete={canManage} busy={busy} onEdit={() => startCategoryEdit(category)} onDelete={() => void remove("category", category)} />
+										<CategoryRow category={category} canManage={canManage} canDelete={canManage} busy={busy} onEdit={() => startCategoryEdit(category)} onDelete={() => void remove("category", category)} />
 										{categoryChildren(category.id).map((child) => (
 											<div className="cms-category-child" key={child.id}>
-												<CategoryRow category={child} canManage={canManage || role === "editor"} canDelete={canManage} busy={busy} onEdit={() => startCategoryEdit(child)} onDelete={() => void remove("category", child)} />
+												<CategoryRow category={child} canManage={canManage} canDelete={canManage} busy={busy} onEdit={() => startCategoryEdit(child)} onDelete={() => void remove("category", child)} />
 											</div>
 										))}
 									</div>
@@ -477,8 +468,7 @@ export default function CmsTaxonomy() {
 						</section>
 					)}
 				</main>
-			</div>
-		</div>
+		</CmsLayout>
 	);
 }
 

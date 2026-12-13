@@ -544,6 +544,60 @@ body:has(.cms-root) {
 	padding-top: 20px;
 }
 
+.cms-dashboard-updates {
+	margin-top: 24px;
+	padding: 20px;
+	border: 1px solid var(--cms-border);
+	border-radius: 8px;
+	background: var(--cms-surface);
+}
+
+.cms-dashboard-updates-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	margin-bottom: 14px;
+}
+
+.cms-dashboard-updates-heading h2 {
+	margin: 4px 0 0;
+	font-size: 17px;
+}
+
+.cms-dashboard-update-list {
+	display: grid;
+	border-top: 1px solid var(--cms-border);
+}
+
+.cms-dashboard-update {
+	display: grid;
+	grid-template-columns: 58px minmax(180px, 1fr) 110px 180px 110px;
+	align-items: center;
+	gap: 12px;
+	min-height: 64px;
+	border-bottom: 1px solid #eef0f3;
+	color: var(--cms-text);
+	text-decoration: none;
+}
+
+.cms-dashboard-update:hover {
+	background: #f9fbfe;
+}
+
+.cms-dashboard-update > strong {
+	overflow: hidden;
+	font-size: 12px;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.cms-dashboard-update > small,
+.cms-dashboard-github {
+	color: var(--cms-muted);
+	font-size: 10px;
+}
+
 .cms-access-state {
 	display: grid;
 	justify-items: start;
@@ -1391,6 +1445,16 @@ a.cms-card-title:hover {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 
+	.cms-dashboard-update {
+		grid-template-columns: 58px minmax(140px, 1fr) 100px;
+		padding: 8px 0;
+	}
+
+	.cms-dashboard-github,
+	.cms-dashboard-update > small {
+		grid-column: 2 / -1;
+	}
+
 	.cms-list-controls {
 		grid-template-columns: minmax(0, 1fr) minmax(150px, 0.8fr);
 	}
@@ -1462,6 +1526,28 @@ a.cms-card-title:hover {
 		min-height: 54px;
 		gap: 9px;
 		padding: 0 12px;
+	}
+
+	.cms-dashboard-updates-heading {
+		align-items: flex-start;
+	}
+
+	.cms-dashboard-updates-heading .cms-primary-button {
+		min-height: 34px;
+		padding: 0 9px;
+		white-space: nowrap;
+	}
+
+	.cms-dashboard-update {
+		grid-template-columns: 54px minmax(0, 1fr);
+		gap: 6px 10px;
+		padding: 10px 0;
+	}
+
+	.cms-dashboard-update > .cms-article-status,
+	.cms-dashboard-github,
+	.cms-dashboard-update > small {
+		grid-column: 2;
 	}
 
 	.cms-sidebar {
