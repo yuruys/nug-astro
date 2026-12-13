@@ -64,9 +64,9 @@ Wikiのサイドバーは `astro.config.mjs` のStarlight `autogenerate` を使�
 
 Astroのビルド出力は `dist/` です。Pages Functions はルートの `functions/` から検出され、D1のバインディングは `wrangler.jsonc` で設定されています。D1の再作成、マイグレーション実行、本番データへの書き込み、バインディングや `remote` 設定の変更は、別途承認なしに行わないでください。Wiki同期・初期化スクリプトも実行前に接続先と生成内容を確認してください。
 
-従来の管理画面 `/admin/taxonomy/` では、攻略・ニュースの記事本文とカテゴリ・タグ割当をGitHub上のMarkdown frontmatterに保存し、定義カタログをD1の `taxonomy_categories` / `taxonomy_tags` で管理します。`migrations/0002_create_taxonomy_catalog.sql` が必要です。カテゴリ削除時は利用中の記事を「未分類」へ移し、タグ削除時はfrontmatterのタグ関連付けだけを外します。名称変更・削除の管理APIは、影響するfrontmatterを1つのGit tree commitで更新します。
+Guide、News、Wiki、分類、サーバー、ユーザー、監査ログの管理画面は `/cms/` に集約しています。CMS分類の正本は `src/data/cms-taxonomy.json` で、CMS記事の分類メタデータはCMS専用D1に保存します。従来のDBにある `taxonomy_categories` / `taxonomy_tags` はCMS用分類へ自動移行していないため、データ移行が確認されるまで保持します。`/admin/review/` と `/wiki/manage/` は既存Wiki編集申請ワークフローとして維持しています。
 
-yuruport CMSのカテゴリー・タグ管理は `/cms/taxonomy/` から利用し、CMS用定義の正本を `src/data/cms-taxonomy.json` とします。保存時は既存の `GITHUB_TOKEN` を使い、GitHub Contents APIのファイルSHAとブランチrevisionを検証します。CMS記事のカテゴリーID・タグIDはCMS専用D1の下書きメタデータに保存しますが、カテゴリー・タグ定義をD1へ複製しません。初期JSONは空で、従来の `/admin/taxonomy/` のカタログや公開記事frontmatterからの移行・同期は行いません。使用中や親子関係のある項目は削除できず、削除済み定義は既存記事参照を壊さないようJSON内に保持します。分類機能向けの追加D1マイグレーションはありません。
+旧Guide・News編集APIと画面は撤去しました。`migrations/0001_create_guide_news_management.sql` と `0002_create_taxonomy_catalog.sql` は履歴として変更せず、`migrations/0004_drop_legacy_article_ledger.sql` は既存DBの `articles` と `article_id_history` が空の場合だけ削除します。CMS_DBの `cms_articles` 等には適用されません。マイグレーションは自動実行されず、本番に適用する前に対象DBの件数・バックアップを確認してください。分類テーブルは旧カタログのデータが残るため、別途移行または不要性の確認が必要です。
 
 ### CMS公開スナップショット API
 

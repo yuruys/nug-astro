@@ -7,10 +7,6 @@ import {
 	requiresSourceMode,
 	serializeEditorDocument,
 } from './editor-source.ts';
-import {
-	createArticleEditorDocument,
-	serializeArticleEditorDocument,
-} from './adapters/article-content.ts';
 import { preserveUntouchedMarkdown } from './editor-serialization.ts';
 import {
 	toWikiEditRequestContent,
@@ -155,18 +151,6 @@ test('file extensions distinguish Markdown and MDX', () => {
 	assert.equal(getEditorFormat('article.md'), 'md');
 	assert.equal(getEditorFormat('docs/ARTICLE.MDX'), 'mdx');
 	assert.throws(() => getEditorFormat('article.txt'), /Unsupported editor file format/);
-});
-
-test('Guide and News use the article adapter with the original format', () => {
-	const guide = createArticleEditorDocument('guide', 'guide.md', 'Guide本文\n');
-	const news = createArticleEditorDocument('news', 'news.mdx', 'News本文\n');
-	const guideResult = createEditorResult(guide, guide.body, 'source');
-	const newsResult = createEditorResult(news, news.body, 'source');
-
-	assert.equal(guide.format, 'md');
-	assert.equal(news.format, 'mdx');
-	assert.equal(serializeArticleEditorDocument(guide, guideResult), 'Guide本文\n');
-	assert.equal(serializeArticleEditorDocument(news, newsResult), 'News本文\n');
 });
 
 test('Wiki edit requests contain body only while managed drafts retain frontmatter', () => {

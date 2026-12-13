@@ -1,3 +1,14 @@
+/admin /cms/ 301
+/admin/ /cms/ 301
+/admin/guide /cms/ 301
+/admin/guide/* /cms/ 301
+/admin/news /cms/ 301
+/admin/news/* /cms/ 301
+/admin/servers /cms/servers/ 301
+/admin/servers/* /cms/servers/ 301
+/admin/taxonomy /cms/taxonomy/ 301
+/admin/taxonomy/* /cms/taxonomy/ 301
+/admin/editor-test* /cms/ 301
 /admin/cms /cms/ 301
 /admin/cms/ /cms/ 301
 /admin/cms/new /cms/new/ 301

@@ -1,40 +1,16 @@
 ---
 interface Props {
-	active: "dashboard" | "guide" | "news" | "servers" | "review" | "taxonomy" | "wiki";
+	active: "review" | "wiki";
 }
 
 const { active } = Astro.props;
 
 const navItems = [
 	{
-		key: "dashboard",
-		href: "/admin/",
+		key: "cms",
+		href: "/cms/",
 		icon: "▦",
-		label: "ダッシュボード",
-	},
-	{
-		key: "guide",
-		href: "/admin/guide/",
-		icon: "▤",
-		label: "攻略管理",
-	},
-	{
-		key: "news",
-		href: "/admin/news/",
-		icon: "◷",
-		label: "ニュース管理",
-	},
-	{
-		key: "servers",
-		href: "/admin/servers/",
-		icon: "◈",
-		label: "サーバー管理",
-	},
-	{
-		key: "taxonomy",
-		href: "/admin/taxonomy/",
-		icon: "◇",
-		label: "カテゴリ・タグ",
+		label: "YURUPORT CMS",
 	},
 	{
 		key: "review",
