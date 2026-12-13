@@ -1,0 +1,16 @@
+{
+	"name": "yuruport-cms-publisher",
+	"main": "./index.ts",
+	"compatibility_date": "2026-09-21",
+	"workers_dev": false,
+	"triggers": {
+		"crons": ["* * * * *"]
+	},
+	"d1_databases": [
+		{
+			"binding": "CMS_DB",
+			"database_name": "yuruport-cms-db",
+			"database_id": "3d922d88-f96f-4496-bccb-917f9da96c74"
+		}
+	]
+}

@@ -1,0 +1,20 @@
+---
+import { getCollection } from "astro:content";
+import CmsPublicArticle from "../../../components/cms/CmsPublicArticle.astro";
+
+export async function getStaticPaths() {
+	const articles = await getCollection("cmsWiki");
+	return articles.map((article) => {
+		const { path, url } = article.data;
+		const expectedUrl = `/wiki/cms/${path}/`;
+		if (article.id !== path || url !== expectedUrl) {
+			throw new Error(`CMS Wiki JSON path does not match its public URL: ${article.id}`);
+		}
+		return { params: { path }, props: { article: article.data } };
+	});
+}
+
+const { article } = Astro.props;
+---
+
+<CmsPublicArticle article={article} />

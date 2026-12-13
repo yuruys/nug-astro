@@ -131,13 +131,14 @@ test("generates Guide JSON from CMS_DB taxonomy and the legacy server row", asyn
 		},
 		categories: [{
 			id: CATEGORY_ID,
+			version: 4,
 			type: "guide",
 			slug: "basics",
 			name: "Basics",
 			color: "#3569C8",
 			deleted_at: null,
 		}],
-		tags: [{ id: TAG_ID, slug: "setup", name: "Setup", deleted_at: null }],
+		tags: [{ id: TAG_ID, version: 6, slug: "setup", name: "Setup", deleted_at: null }],
 		server: { id: 23, slug: "game-server", name: "Game Server", enabled: 0 },
 	});
 
@@ -153,6 +154,28 @@ test("generates Guide JSON from CMS_DB taxonomy and the legacy server row", asyn
 		color: "#3569C8",
 	});
 	assert.deepEqual(result.publicJson.tags, [{ id: TAG_ID, slug: "setup", name: "Setup" }]);
+	assert.deepEqual(result.inputVersions, {
+		article: {
+			status: "published",
+			updatedAt: "2026-12-02 11:22:33",
+			slug: "release-notes",
+			type: "guide",
+			publishedAt: "2026-12-01 10:20:30",
+			publishedRevisionNumber: 3,
+			publicPath: "/guide/cms/game-server/release-notes/",
+			serverId: "23",
+			wikiPath: null,
+			parentPath: null,
+			sortOrder: 0,
+		},
+		draft: {
+			version: 99,
+			categoryId: CATEGORY_ID,
+			tags: [{ id: TAG_ID, version: 6 }],
+		},
+		category: { id: CATEGORY_ID, version: 4 },
+		server: { id: 23, slug: "game-server", name: "Game Server" },
+	});
 	assert.equal(db.queries.length, 1);
 	assert.match(db.queries[0].sql, /FROM servers/);
 	assert.doesNotMatch(db.queries[0].sql, /enabled\s*=/i);
@@ -283,6 +306,7 @@ test("rejects deleted categories and tags distinctly from missing taxonomy rows"
 		draft: { category_id: CATEGORY_ID },
 		categories: [{
 			id: CATEGORY_ID,
+			version: 1,
 			type: "news",
 			slug: "updates",
 			name: "Updates",
@@ -299,6 +323,7 @@ test("rejects deleted categories and tags distinctly from missing taxonomy rows"
 		draft: { tags_json: JSON.stringify([TAG_ID]) },
 		tags: [{
 			id: TAG_ID,
+			version: 1,
 			slug: "old-tag",
 			name: "Old tag",
 			deleted_at: "2026-12-01 10:00:00",

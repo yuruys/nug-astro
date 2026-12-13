@@ -1,0 +1,20 @@
+---
+import { getCollection } from "astro:content";
+import CmsPublicArticle from "../../../components/cms/CmsPublicArticle.astro";
+
+export async function getStaticPaths() {
+	const articles = await getCollection("cmsNews");
+	return articles.map((article) => {
+		const { slug, url } = article.data;
+		const expectedUrl = `/news/cms/${slug}/`;
+		if (article.id !== slug || url !== expectedUrl) {
+			throw new Error(`CMS News JSON path does not match its public URL: ${article.id}`);
+		}
+		return { params: { slug }, props: { article: article.data } };
+	});
+}
+
+const { article } = Astro.props;
+---
+
+<CmsPublicArticle article={article} />

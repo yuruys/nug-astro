@@ -4,7 +4,7 @@ import type {
 	CmsPublicTag,
 	CmsPublicJsonResult,
 } from "./_public-json";
-// @ts-expect-error Native Node tests load TypeScript directly and require explicit file extensions.
+// @ts-ignore TypeScript is imported directly by the Node test runner.
 import { CmsPublicJsonError, generateCmsPublicJson } from "./_public-json.ts";
 
 export interface CmsPublicDataEnvironment {
@@ -37,6 +37,7 @@ interface ArticleRow {
 
 interface DraftRow {
 	content_json: string;
+	version: number;
 	title: string;
 	description: string;
 	category_id: string | null;
@@ -53,10 +54,12 @@ interface DraftRow {
 
 interface CategoryRow extends CmsPublicCategory {
 	type: CmsPublicArticleType;
+	version: number;
 	deleted_at: string | null;
 }
 
 interface TagRow extends CmsPublicTag {
+	version: number;
 	deleted_at: string | null;
 }
 
@@ -68,6 +71,40 @@ interface ServerRow {
 
 const ARTICLE_ID_PATTERN =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface CmsPublicInputVersions {
+	article: {
+		status: string;
+		updatedAt: string;
+		slug: string;
+		type: CmsPublicArticleType;
+		publishedAt: string | null;
+		publishedRevisionNumber: number | null;
+		publicPath: string | null;
+		serverId: string | null;
+		wikiPath: string | null;
+		parentPath: string | null;
+		sortOrder: number;
+	};
+	draft: {
+		version: number;
+		categoryId: string | null;
+		tags: { id: string; version: number }[];
+	};
+	category: { id: string; version: number } | null;
+	server: { id: number; slug: string; name: string } | null;
+}
+
+export interface CmsPublicDataResult extends CmsPublicJsonResult {
+	inputVersions: CmsPublicInputVersions;
+}
+
+export interface CmsPublicJsonPublication {
+	revision: number;
+	publishedAt: string;
+	updatedAt: string;
+	allowUnsetPublicPath?: boolean;
+}
 
 function parseTagIds(value: string): string[] {
 	let parsed: unknown;
@@ -109,7 +146,8 @@ export async function generateCmsPublicJsonFromDatabase(
 	env: CmsPublicDataEnvironment,
 	articleId: string,
 	siteOrigin?: string | null,
-): Promise<CmsPublicJsonResult> {
+	publication?: CmsPublicJsonPublication,
+): Promise<CmsPublicDataResult> {
 	if (!ARTICLE_ID_PATTERN.test(articleId)) {
 		throw new CmsPublicDataError("記事IDの形式が不正です。");
 	}
@@ -140,7 +178,7 @@ export async function generateCmsPublicJsonFromDatabase(
 
 	const draft = await cmsDb.prepare(`
 		SELECT
-			content_json, title, description, category_id, tags_json,
+			content_json, version, title, description, category_id, tags_json,
 			thumbnail_url, thumbnail_alt, seo_title, seo_description, seo_og_image,
 			article_date, source_name, source_url
 		FROM cms_drafts
@@ -150,12 +188,6 @@ export async function generateCmsPublicJsonFromDatabase(
 
 	if (!draft) {
 		throw new CmsPublicDataError("CMS_DBに記事の下書きが見つかりません。");
-	}
-	if (article.published_revision_number === null) {
-		throw new CmsPublicDataError("公開revision番号（published_revision_number）が未設定です。");
-	}
-	if (article.published_at === null) {
-		throw new CmsPublicDataError("公開日時（published_at）が未設定です。");
 	}
 	let articleDate: string | undefined;
 	if (article.type === "news") {
@@ -173,9 +205,10 @@ export async function generateCmsPublicJsonFromDatabase(
 	}
 
 	let category: CmsPublicCategory | null = null;
+	let versionedCategory: CmsPublicInputVersions["category"] = null;
 	if (draft.category_id !== null) {
 		const categoryRow = await cmsDb.prepare(`
-			SELECT id, type, slug, name, color, deleted_at
+			SELECT id, version, type, slug, name, color, deleted_at
 			FROM cms_categories
 			WHERE id = ?
 			LIMIT 1
@@ -195,14 +228,19 @@ export async function generateCmsPublicJsonFromDatabase(
 			name: categoryRow.name,
 			color: categoryRow.color,
 		};
+		versionedCategory = {
+			id: categoryRow.id,
+			version: categoryRow.version,
+		};
 	}
 
 	const tagIds = parseTagIds(draft.tags_json);
 	let tags: CmsPublicTag[] = [];
+	let versionedTags: { id: string; version: number }[] = [];
 	if (tagIds.length > 0) {
 		const placeholders = tagIds.map(() => "?").join(", ");
 		const tagResult = await cmsDb.prepare(`
-			SELECT id, slug, name, deleted_at
+			SELECT id, version, slug, name, deleted_at
 			FROM cms_tags
 			WHERE id IN (${placeholders})
 		`).bind(...tagIds).all<TagRow>();
@@ -225,9 +263,17 @@ export async function generateCmsPublicJsonFromDatabase(
 			}
 			return { id: tag.id, slug: tag.slug, name: tag.name };
 		});
+		versionedTags = tagIds.map((id) => {
+			const tag = tagsById.get(id);
+			if (!tag) {
+				throw new CmsPublicDataError(`指定されたタグがCMS_DBにありません: ${id}`);
+			}
+			return { id: tag.id, version: tag.version };
+		});
 	}
 
 	let server: { slug: string; name: string } | undefined;
+	let versionedServer: CmsPublicInputVersions["server"] = null;
 	if (article.type === "guide") {
 		const serverId = requiredServerId(article.server_id);
 		const serverRow = await env.DB.prepare(`
@@ -243,6 +289,11 @@ export async function generateCmsPublicJsonFromDatabase(
 			throw new CmsPublicDataError("DB.serversのIDがCMS_DBのserver_idと一致しません。");
 		}
 		server = { slug: serverRow.slug, name: serverRow.name };
+		versionedServer = {
+			id: serverRow.id,
+			slug: serverRow.slug,
+			name: serverRow.name,
+		};
 	}
 
 	const sourceName = draft.source_name;
@@ -256,6 +307,17 @@ export async function generateCmsPublicJsonFromDatabase(
 	}
 
 	let result: CmsPublicJsonResult;
+	const revision = publication?.revision ?? article.published_revision_number;
+	const publishedAt = publication?.publishedAt ?? article.published_at;
+	const updatedAt = publication?.updatedAt
+		?? article.public_updated_at
+		?? article.updated_at;
+	if (revision === null) {
+		throw new CmsPublicDataError("公開revision番号（published_revision_number）が未設定です。");
+	}
+	if (publishedAt === null) {
+		throw new CmsPublicDataError("公開日時（published_at）が未設定です。");
+	}
 	try {
 		result = generateCmsPublicJson({
 			id: article.id,
@@ -271,9 +333,9 @@ export async function generateCmsPublicJsonFromDatabase(
 			seoTitle: draft.seo_title,
 			seoDescription: draft.seo_description,
 			seoOgImage: draft.seo_og_image,
-			revision: article.published_revision_number,
-			publishedAt: article.published_at,
-			updatedAt: article.public_updated_at ?? article.updated_at,
+			revision,
+			publishedAt,
+			updatedAt,
 			siteOrigin,
 			...(server === undefined ? {} : { server }),
 			...(articleDate === undefined ? {} : { articleDate }),
@@ -293,14 +355,46 @@ export async function generateCmsPublicJsonFromDatabase(
 		throw error;
 	}
 
-	if (typeof article.public_path !== "string" || article.public_path.trim().length === 0) {
-		throw new CmsPublicDataError("cms_articles.public_pathが未設定です。");
+	if (
+		typeof article.public_path !== "string" ||
+		article.public_path.trim().length === 0
+	) {
+		if (!(publication?.allowUnsetPublicPath && article.public_path === null)) {
+			throw new CmsPublicDataError("cms_articles.public_pathが未設定です。");
+		}
 	}
-	if (article.public_path !== result.publicJson.url) {
+	if (article.public_path !== null && article.public_path !== result.publicJson.url) {
 		throw new CmsPublicDataError(
 			`保存済みpublic_pathと生成URLが一致しません: ${article.public_path} != ${result.publicJson.url}`,
 		);
 	}
+	if (article.public_path === null && !publication?.allowUnsetPublicPath) {
+		throw new CmsPublicDataError("cms_articles.public_pathが未設定です。");
+	}
 
-	return result;
+	return {
+		...result,
+		inputVersions: {
+			article: {
+				status: article.status,
+				updatedAt: article.updated_at,
+				slug: article.slug,
+				type: article.type,
+				publishedAt: article.published_at,
+				publishedRevisionNumber: article.published_revision_number,
+				publicPath: article.public_path,
+				serverId: article.server_id,
+				wikiPath: article.wiki_path,
+				parentPath: article.parent_path,
+				sortOrder: article.sort_order,
+			},
+			draft: {
+				version: draft.version,
+				categoryId: draft.category_id,
+				tags: versionedTags,
+			},
+			category: versionedCategory,
+			server: versionedServer,
+		},
+	};
 }

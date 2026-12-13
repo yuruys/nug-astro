@@ -1,0 +1,10 @@
+{
+	"extends": "../../functions/tsconfig.json",
+	"compilerOptions": {
+		"types": []
+	},
+	"include": [
+		"../../functions/types.d.ts",
+		"./**/*.ts"
+	]
+}

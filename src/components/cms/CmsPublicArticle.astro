@@ -1,0 +1,123 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import CmsArticleBody from "./CmsArticleBody.astro";
+import type { CmsGuide, CmsNews, CmsWiki } from "../../lib/cms-content";
+
+const { article } = Astro.props as { article: CmsGuide | CmsNews | CmsWiki };
+const articleDate = article.type === "news"
+	? article.articleDate
+	: article.publishedAt.slice(0, 10);
+const description = article.seo.description || article.description;
+---
+
+<Layout title={`${article.seo.title || article.title} | ゆるぽーと`} description={description}>
+	<main class="cms-article">
+		<header class="article-header">
+			{article.type === "guide" && <p class="article-context">{article.server.name}</p>}
+			{article.category && <p class="article-context">{article.category.name}</p>}
+			<h1>{article.title}</h1>
+			{article.description && <p class="article-description">{article.description}</p>}
+			<time datetime={articleDate}>{articleDate}</time>
+			{article.type === "news" && article.source && (
+				<p class="article-source">
+					出典: <a href={article.source.url} rel="noreferrer">{article.source.name}</a>
+				</p>
+			)}
+		</header>
+
+		{article.thumbnail && (
+			<figure class="article-thumbnail">
+				<img src={article.thumbnail.src} alt={article.thumbnail.alt} />
+			</figure>
+		)}
+
+		<CmsArticleBody body={article.body} />
+
+		{article.tags.length > 0 && (
+			<ul class="article-tags" aria-label="タグ">
+				{article.tags.map((tag) => <li>{tag.name}</li>)}
+			</ul>
+		)}
+	</main>
+</Layout>
+
+<style>
+	.cms-article {
+		width: min(860px, calc(100% - 48px));
+		margin: 0 auto;
+		padding: 64px 0 88px;
+	}
+
+	.article-header {
+		padding-bottom: 32px;
+		border-bottom: 1px solid var(--color-border);
+	}
+
+	.article-context {
+		margin-bottom: 8px;
+		color: var(--color-text-secondary);
+		font-size: 12px;
+		font-weight: 700;
+	}
+
+	h1 {
+		font-size: clamp(32px, 6vw, 44px);
+		line-height: 1.25;
+		letter-spacing: -0.04em;
+	}
+
+	.article-description {
+		margin-top: 16px;
+		color: var(--color-text-secondary);
+	}
+
+	time,
+	.article-source {
+		display: block;
+		margin-top: 14px;
+		color: var(--color-text-secondary);
+		font-size: 13px;
+	}
+
+	.article-source a {
+		color: var(--color-accent);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+
+	.article-thumbnail {
+		margin: 32px 0;
+	}
+
+	.article-thumbnail img {
+		display: block;
+		max-width: 100%;
+		max-height: 520px;
+		margin: 0 auto;
+		object-fit: contain;
+	}
+
+	.article-tags {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 32px;
+		padding: 0;
+		list-style: none;
+	}
+
+	.article-tags li {
+		padding: 4px 10px;
+		border: 1px solid var(--color-border);
+		border-radius: 999px;
+		color: var(--color-text-secondary);
+		font-size: 12px;
+	}
+
+	@media (max-width: 600px) {
+		.cms-article {
+			width: calc(100% - 32px);
+			padding: 44px 0 64px;
+		}
+	}
+</style>

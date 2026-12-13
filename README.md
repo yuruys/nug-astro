@@ -66,7 +66,33 @@ Astroのビルド出力は `dist/` です。Pages Functions はルートの `fun
 
 従来の管理画面 `/admin/taxonomy/` では、攻略・ニュースの記事本文とカテゴリ・タグ割当をGitHub上のMarkdown frontmatterに保存し、定義カタログをD1の `taxonomy_categories` / `taxonomy_tags` で管理します。`migrations/0002_create_taxonomy_catalog.sql` が必要です。カテゴリ削除時は利用中の記事を「未分類」へ移し、タグ削除時はfrontmatterのタグ関連付けだけを外します。名称変更・削除の管理APIは、影響するfrontmatterを1つのGit tree commitで更新します。
 
-yuruport CMSのカテゴリー・タグ管理は `/admin/cms/taxonomy/` から利用し、CMS用定義の正本を `src/data/cms-taxonomy.json` とします。保存時は既存の `GITHUB_TOKEN` を使い、GitHub Contents APIのファイルSHAとブランチrevisionを検証します。CMS記事のカテゴリーID・タグIDはCMS専用D1の下書きメタデータに保存しますが、カテゴリー・タグ定義をD1へ複製しません。初期JSONは空で、従来の `/admin/taxonomy/` のカタログや公開記事frontmatterからの移行・同期は行いません。使用中や親子関係のある項目は削除できず、削除済み定義は既存記事参照を壊さないようJSON内に保持します。CMS向けの追加D1マイグレーションはありません。
+yuruport CMSのカテゴリー・タグ管理は `/admin/cms/taxonomy/` から利用し、CMS用定義の正本を `src/data/cms-taxonomy.json` とします。保存時は既存の `GITHUB_TOKEN` を使い、GitHub Contents APIのファイルSHAとブランチrevisionを検証します。CMS記事のカテゴリーID・タグIDはCMS専用D1の下書きメタデータに保存しますが、カテゴリー・タグ定義をD1へ複製しません。初期JSONは空で、従来の `/admin/taxonomy/` のカタログや公開記事frontmatterからの移行・同期は行いません。使用中や親子関係のある項目は削除できず、削除済み定義は既存記事参照を壊さないようJSON内に保持します。分類機能向けの追加D1マイグレーションはありません。
+
+### CMS公開スナップショット API
+
+`POST /api/cms/articles/{id}/snapshot` は、公開JSON・GitHub保存先パス・入力versionをCMS_DBの `cms_operations.snapshot_json` に保存します。管理者は全記事種別を扱え、editorはWiki記事のみ扱えます。初回公開日時・revision番号・public pathはサーバー側で決定し、このAPIはGitHubへの書き込みや公開処理を行いません。
+
+リクエストには同一Originの `Origin`、ログインCookie、`Idempotency-Key` ヘッダー（8〜128文字）と、JSON本文の `expected_version` が必要です。有効な編集ロックの `lock_token` は初回snapshot作成時の証明に限り、保存済みsnapshotの再試行では不要かつ比較対象外です。同じキー・記事・actor・versionでの再試行は保存済みスナップショットを返します。キーを異なる記事・actor・versionに再利用すると `409` を返します。初回作成は `201`、再試行は `200` です。
+
+公開パスは `cms_articles.public_path` と、別記事のsnapshot operationに保存された `snapshot_json.public_path` の両方を照合して予約します。同一記事自身の公開パスは再公開時に除外します。`failed` と `canceled` 以外のsnapshot operationは予約を保持します。operationと監査ログのbatchが失敗した場合、予約も残りません。
+
+Guideのサーバー情報は既存 `DB` からsnapshot作成時に取得し、CMS_DBのsnapshotへ固定します。CMS_DBと既存DBをまたぐtransactionはできないため完全な原子的一貫性は保証できません。取得後、CMS_DB保存前に再取得して変更を検出しますが、その最終確認からCMS_DBへの保存までの短い競合窓は残ります。
+
+### CMS公開処理Worker
+
+CMSの公開処理は `workers/cms-publisher/` の専用Cloudflare Workerが1分ごとのCronでCMS_DBをポーリングします。Pages Functionsの`waitUntil`はHTTP応答後の継続実行を保証せず、失敗後の回収もできないため採用していません。キューに保存されたoperationを条件付きUPDATEと5分leaseでclaimし、重複実行を防ぎます。lease切れの`validating` / `github_processing`は再claimでき、Cronが一度実行されなくても未処理operationはDBに残ります。1回のCronで最大10件を処理します。
+
+Workerは保存済み`snapshot_json`のSHA-256をGitHub API呼び出し前に検証し、その中の`public_json`だけを公開します。Guide・Newsはmain上のCMS JSONを更新します。Wikiは`cms/publish/{operation_id}`ブランチにJSONを反映してmain宛のPull Requestを作成し、レビュー中は`awaiting_review`を維持します。WikiのPR状態は5分間隔で確認し、マージ後にmainのJSONがsnapshotと一致した場合だけ公開を確定します。レビュー中にmain側の記事revisionが変化した場合は古いPRを閉じます。
+
+Astroは`src/content/cms/guide/`、`src/content/cms/news/`、`src/content/cms/wiki/`のPublisher JSONを別々のcontent collectionとして読み込みます。公開URLはGuideが`/guide/cms/{server_slug}/{slug}/`、Newsが`/news/cms/{slug}/`、Wikiが`/wiki/cms/{path}/`です。これらのディレクトリにはPublisherが出力した公開JSONのみを置き、CMS_DB内の下書きや未公開snapshotはAstroの入力に含めません。
+
+Workerは処理期限を設け、D1が返す実際のlease期限と応答遅延を考慮してheartbeatを延長します。GitHub書き込み直前にも、非同期処理を挟まず、処理期限・確認済みlease期限・guard状態を再確認します。これによりlease喪失や期限超過を検出したWorkerは送信を開始しません。ただしGitHub API自体はleaseを検証しないため、最終確認後からGitHubが書き込みを受理するまでの外部競合窓は残り、完全な外部排他は保証しません。
+
+CMSの公開確定はD1 batch内でleaseを検証してoperationを一時的に`finalizing`へ進め、記事・revision・audit・operation成功を条件付きで更新します。batch末尾の条件付きconstraint guardは途中の条件不成立をSQLエラーにし、Cloudflare D1 batch全体をロールバックさせます。SQL例外の場合もbatch全体がロールバックされ、失敗時はoperationの予約を保持して`needs_attention`で再照合します。
+
+Guide・Newsのmain更新やWikiのbranch・ファイル・PR操作を開始した後は、HTTP statusだけでは副作用がなかったと判断できないため、失敗・通信例外・タイムアウト時は`needs_attention`にして公開パス予約を維持します。5分後の再試行ではGitHubの現在のファイル・ブランチ・PRを照合し、GitHubの状態や保存済みbaselineを確認できない場合は書き込みへ進まず予約を維持します。`failed`にできるのはGitHub副作用が一度も開始されていないと確認できる場合だけです。失敗した記事は競合を解消してから新しいsnapshot operationを作成してください。
+
+leaseを持たない既存`cms_operations`を停止後に安全に回収できないため、CMS専用DB migration `0006_cms_publisher_leases.sql` でlease列と検索indexを追加しています。既存`DB`や旧公開処理は使用・変更しません。Workerには既存Pages Functionsと同じGitHub認証情報名`GITHUB_TOKEN`をWorker固有のsecretとして設定し、`src/content/cms/`へのContents書き込みとPull Requestの読み書き権限を付与してください。Pages側のsecretは別Workerへ自動共有されません。Worker用設定は`workers/cms-publisher/wrangler.jsonc`です。利用開始時は運用承認のうえCMS migrationを適用し、Worker secretを設定してからCron Workerをデプロイしてください。この作業中にmigration適用・secret設定・デプロイは行っていません。
 
 Cloudflare Pages Functionsをローカルで確認する場合は、初回にローカルD1へマイグレーションを適用してからビルド・起動します。
 

@@ -4,6 +4,12 @@ import { z } from "astro/zod";
 
 import { docsLoader } from "@astrojs/starlight/loaders";
 import { docsSchema } from "@astrojs/starlight/schema";
+import {
+	cmsGuideSchema,
+	cmsNewsSchema,
+	cmsWikiSchema,
+	getCmsContentEntryId,
+} from "./lib/cms-content";
 
 
 /* ========================================
@@ -96,6 +102,37 @@ const news = defineCollection({
 });
 
 /* ========================================
+   CMS Publisher JSON
+======================================== */
+
+const cmsGuide = defineCollection({
+	loader: glob({
+		pattern: "**/*.json",
+		base: "./src/content/cms/guide",
+		generateId: ({ entry }) => getCmsContentEntryId(entry),
+	}),
+	schema: cmsGuideSchema,
+});
+
+const cmsNews = defineCollection({
+	loader: glob({
+		pattern: "**/*.json",
+		base: "./src/content/cms/news",
+		generateId: ({ entry }) => getCmsContentEntryId(entry),
+	}),
+	schema: cmsNewsSchema,
+});
+
+const cmsWiki = defineCollection({
+	loader: glob({
+		pattern: "**/*.json",
+		base: "./src/content/cms/wiki",
+		generateId: ({ entry }) => getCmsContentEntryId(entry),
+	}),
+	schema: cmsWikiSchema,
+});
+
+/* ========================================
    Tool
 ======================================== */
 
@@ -145,6 +182,12 @@ export const collections = {
 	/* Astro ニュース */
 
 	news,
+
+	/* yuruport CMS公開記事 */
+
+	cmsGuide,
+	cmsNews,
+	cmsWiki,
 
 
 	/* Astro ツール */
