@@ -52,6 +52,10 @@ interface Article {
 	created_at: string;
 	updated_at?: string;
 	published_at: string | null;
+	server_id?: string | null;
+	wiki_path?: string | null;
+	parent_path?: string | null;
+	sort_order?: number;
 	title?: string;
 	description?: string;
 }
@@ -66,6 +70,7 @@ interface Draft {
 	thumbnail_url: string | null;
 	seo_title: string | null;
 	seo_description: string | null;
+	article_date?: string | null;
 }
 
 interface ArticleDetail {
@@ -108,8 +113,14 @@ interface FormValues {
 	categoryId: string;
 	tags: string[];
 	thumbnailUrl: string;
+	thumbnailAlt: string;
 	seoTitle: string;
 	seoDescription: string;
+	seoOgImage: string;
+	serverId: string;
+	articleDate: string;
+	wikiPath: string;
+	sortOrder: string;
 }
 
 interface ApiArticleList {
@@ -156,8 +167,14 @@ const freshForm = (type: ArticleType): FormValues => ({
 	categoryId: "",
 	tags: [],
 	thumbnailUrl: "",
+	thumbnailAlt: "",
 	seoTitle: "",
 	seoDescription: "",
+	seoOgImage: "",
+	serverId: "",
+	articleDate: new Date().toISOString().slice(0, 10),
+	wikiPath: "",
+	sortOrder: "0",
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1015,8 +1032,14 @@ export default function CmsAdmin({
 				categoryId: data.draft.category_id ?? "",
 				tags: data.draft.tags,
 				thumbnailUrl: data.draft.thumbnail_url ?? "",
+				thumbnailAlt: data.draft.thumbnail_alt ?? "",
 				seoTitle: data.draft.seo_title ?? "",
 				seoDescription: data.draft.seo_description ?? "",
+				seoOgImage: data.draft.seo_og_image ?? "",
+				serverId: data.article.server_id ?? "",
+				articleDate: data.draft.article_date ?? "",
+				wikiPath: data.article.wiki_path ?? data.article.slug,
+				sortOrder: String(data.article.sort_order ?? 0),
 			};
 
 			setArticle(data.article);
@@ -1280,8 +1303,11 @@ export default function CmsAdmin({
 				category_id: currentForm.categoryId || null,
 				tags: tagValue,
 				thumbnail_url: currentForm.thumbnailUrl.trim() || null,
+				thumbnail_alt: currentForm.thumbnailAlt,
 				seo_title: currentForm.seoTitle.trim() || null,
 				seo_description: currentForm.seoDescription.trim() || null,
+				seo_og_image: currentForm.seoOgImage.trim() || null,
+				article_date: currentForm.articleDate || null,
 			}
 			: {
 				type: currentForm.type,
@@ -1292,8 +1318,15 @@ export default function CmsAdmin({
 				category_id: currentForm.categoryId || null,
 				tags: tagValue,
 				thumbnail_url: currentForm.thumbnailUrl.trim() || null,
+				thumbnail_alt: currentForm.thumbnailAlt,
 				seo_title: currentForm.seoTitle.trim() || null,
 				seo_description: currentForm.seoDescription.trim() || null,
+				seo_og_image: currentForm.seoOgImage.trim() || null,
+				server_id: currentForm.serverId || null,
+				article_date: currentForm.articleDate || null,
+				wiki_path: currentForm.wikiPath || null,
+				parent_path: currentForm.wikiPath.includes("/") ? currentForm.wikiPath.slice(0, currentForm.wikiPath.lastIndexOf("/")) : null,
+				sort_order: Number(currentForm.sortOrder || 0),
 			};
 
 		const requestSnapshot = snapshot({
@@ -1571,8 +1604,14 @@ export default function CmsAdmin({
 				categoryId: latest.draft.category_id ?? "",
 				tags: latest.draft.tags,
 				thumbnailUrl: latest.draft.thumbnail_url ?? "",
+				thumbnailAlt: latest.draft.thumbnail_alt ?? "",
 				seoTitle: latest.draft.seo_title ?? "",
 				seoDescription: latest.draft.seo_description ?? "",
+				seoOgImage: latest.draft.seo_og_image ?? "",
+				serverId: latest.article.server_id ?? "",
+				articleDate: latest.draft.article_date ?? "",
+				wikiPath: latest.article.wiki_path ?? latest.article.slug,
+				sortOrder: String(latest.article.sort_order ?? 0),
 			};
 
 			readyRef.current = false;
@@ -2196,6 +2235,7 @@ export default function CmsAdmin({
 							{currentType === "wiki" && publication.status === "succeeded" && (
 								<span>Pull Requestのマージとmain上の公開データを確認しました。</span>
 							)}
+							{publication.status === "succeeded" && <span>GitHub反映は完了しました。サイトのビルド・デプロイ完了はCloudflare Pages側で確認してください。</span>}
 							{publication.pull_request_url && (
 								<a href={publication.pull_request_url} target="_blank" rel="noreferrer">
 									Pull Request #{publication.pull_request_number ?? ""}
@@ -2296,6 +2336,10 @@ export default function CmsAdmin({
 									placeholder="記事の内容を短く紹介します"
 								/>
 							</div>
+							{form.type === "guide" && <div className="cms-field"><label htmlFor="cms-server-id">対象サーバーID <span className="cms-required">必須</span></label><input id="cms-server-id" inputMode="numeric" value={form.serverId} onChange={(event) => updateForm("serverId", event.target.value)} placeholder="サーバー管理に表示されるID" /></div>}
+							{form.type === "guide" && <a className="cms-inline-button" href="/cms/servers/">サーバー管理でIDを確認</a>}
+							{form.type === "news" && <div className="cms-field"><label htmlFor="cms-article-date">記事日付 <span className="cms-required">必須</span></label><input id="cms-article-date" type="date" value={form.articleDate} onChange={(event) => updateForm("articleDate", event.target.value)} /></div>}
+							{form.type === "wiki" && <><div className="cms-field"><label htmlFor="cms-wiki-path">Wikiページパス <span className="cms-required">必須</span></label><input id="cms-wiki-path" value={form.wikiPath} onChange={(event) => updateForm("wikiPath", event.target.value)} placeholder="getting-started/setup" /><p className="cms-field-help">親ページを含む階層をスラッシュで区切ります。</p></div><div className="cms-field"><label htmlFor="cms-wiki-order">並び順</label><input id="cms-wiki-order" type="number" min="0" max="1000000" value={form.sortOrder} onChange={(event) => updateForm("sortOrder", event.target.value)} /></div></>}
 							<div className="cms-editor-heading">
 								<div><h2>本文</h2><p>ブロックを入力。行頭の「/」からブロックを追加できます。</p></div>
 								<span>BlockNote</span>
@@ -2376,6 +2420,7 @@ export default function CmsAdmin({
 								<div className="cms-field">
 									<label htmlFor="cms-thumbnail">サムネイルURL</label>
 									<input id="cms-thumbnail" type="text" inputMode="url" value={form.thumbnailUrl} onChange={(event) => updateForm("thumbnailUrl", event.target.value)} placeholder="https://example.com/image.jpg" />
+					<input aria-label="サムネイル代替テキスト" value={form.thumbnailAlt} onChange={(event) => updateForm("thumbnailAlt", event.target.value)} maxLength={1000} placeholder="画像の説明（alt）" />
 									<p className="cms-field-help">https:// または / から始まるURL。画像アップロードには対応していません。</p>
 								</div>
 								<div className="cms-settings-divider" />
@@ -2388,6 +2433,7 @@ export default function CmsAdmin({
 									<label htmlFor="cms-seo-description">SEO description</label>
 									<textarea id="cms-seo-description" rows={4} value={form.seoDescription} onChange={(event) => updateForm("seoDescription", event.target.value)} maxLength={5000} placeholder="検索結果に表示する説明文" />
 								</div>
+				<div className="cms-field"><label htmlFor="cms-seo-image">OG image URL</label><input id="cms-seo-image" value={form.seoOgImage} onChange={(event) => updateForm("seoOgImage", event.target.value)} maxLength={2048} placeholder="https://example.com/og.png" /></div>
 								{article?.updated_at && (
 									<div className="cms-settings-meta"><span>最終更新</span><strong>{formatUpdatedAt(article.updated_at)}</strong></div>
 								)}

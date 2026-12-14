@@ -23,6 +23,10 @@ interface ArticleRow {
 	updated_at: string;
 	published_at: string | null;
 	published_commit_sha: string | null;
+	server_id?: string | null;
+	wiki_path?: string | null;
+	parent_path?: string | null;
+	sort_order?: number;
 }
 
 interface DraftRow {
@@ -38,6 +42,11 @@ interface DraftRow {
 	thumbnail_url: string | null;
 	seo_title: string | null;
 	seo_description: string | null;
+	article_date?: string | null;
+	source_name?: string | null;
+	source_url?: string | null;
+	thumbnail_alt?: string | null;
+	seo_og_image?: string | null;
 }
 
 interface LockRow {
@@ -138,7 +147,8 @@ export const onRequestGet = withCmsApi(
 		const article = await db.prepare(`
 			SELECT
 				id, type, slug, status, author_id,
-				created_at, updated_at, published_at, published_commit_sha
+				created_at, updated_at, published_at, published_commit_sha,
+				server_id, wiki_path, parent_path, sort_order
 			FROM cms_articles
 			WHERE id = ?
 			LIMIT 1
@@ -156,7 +166,8 @@ export const onRequestGet = withCmsApi(
 			SELECT
 				content_json, version, updated_by, created_at, updated_at,
 				title, description, category_id, tags_json,
-				thumbnail_url, seo_title, seo_description
+				thumbnail_url, seo_title, seo_description,
+				article_date, source_name, source_url, thumbnail_alt, seo_og_image
 			FROM cms_drafts
 			WHERE article_id = ?
 			LIMIT 1
@@ -185,8 +196,11 @@ export const onRequestGet = withCmsApi(
 				category_id: draft.category_id,
 				tags: parseStoredTags(draft.tags_json),
 				thumbnail_url: draft.thumbnail_url,
+				thumbnail_alt: draft.thumbnail_alt ?? null,
 				seo_title: draft.seo_title,
 				seo_description: draft.seo_description,
+				seo_og_image: draft.seo_og_image ?? null,
+				article_date: draft.article_date ?? null,
 			},
 		});
 	},
@@ -228,6 +242,13 @@ export const onRequestPut = withCmsApi(
 			"thumbnail_url",
 			"seo_title",
 			"seo_description",
+			"article_date",
+			"thumbnail_alt",
+			"seo_og_image",
+			"server_id",
+			"wiki_path",
+			"parent_path",
+			"sort_order",
 		];
 
 		if (!hasOnlyAllowedKeys(body, allowedKeys)) {
@@ -270,7 +291,8 @@ export const onRequestPut = withCmsApi(
 		const article = await db.prepare(`
 			SELECT
 				id, type, slug, status, author_id,
-				created_at, updated_at, published_at, published_commit_sha
+				created_at, updated_at, published_at, published_commit_sha,
+				server_id, wiki_path, parent_path, sort_order
 			FROM cms_articles
 			WHERE id = ?
 			LIMIT 1
@@ -292,7 +314,8 @@ export const onRequestPut = withCmsApi(
 			SELECT
 				content_json, version, updated_by, created_at, updated_at,
 				title, description, category_id, tags_json,
-				thumbnail_url, seo_title, seo_description
+				thumbnail_url, seo_title, seo_description,
+				article_date, thumbnail_alt, seo_og_image
 			FROM cms_drafts
 			WHERE article_id = ?
 			LIMIT 1
@@ -350,8 +373,15 @@ export const onRequestPut = withCmsApi(
 		const description = optionalText(body, "description", 5000, current.description);
 		const categoryId = optionalText(body, "category_id", 200, current.category_id);
 		const thumbnailUrl = optionalText(body, "thumbnail_url", 2048, current.thumbnail_url);
+		const thumbnailAlt = optionalText(body, "thumbnail_alt", 1000, current.thumbnail_alt ?? null);
 		const seoTitle = optionalText(body, "seo_title", 300, current.seo_title);
 		const seoDescription = optionalText(body, "seo_description", 5000, current.seo_description);
+		const seoOgImage = optionalText(body, "seo_og_image", 2048, current.seo_og_image ?? null);
+		const articleDate = optionalText(body, "article_date", 10, current.article_date ?? null);
+		const serverId = optionalText(body, "server_id", 20, article.server_id ?? null);
+		const wikiPath = optionalText(body, "wiki_path", 240, article.wiki_path ?? null);
+		const parentPath = optionalText(body, "parent_path", 240, article.parent_path ?? null);
+		const sortOrder = "sort_order" in body ? body.sort_order : (article.sort_order ?? 0);
 		const tags = "tags" in body
 			? parseTags(body.tags)
 			: parseStoredTags(current.tags_json);
@@ -361,8 +391,11 @@ export const onRequestPut = withCmsApi(
 			description === undefined || description === null ||
 			categoryId === undefined ||
 			thumbnailUrl === undefined ||
+			thumbnailAlt === undefined || seoOgImage === undefined ||
 			seoTitle === undefined ||
 			seoDescription === undefined ||
+			articleDate === undefined ||
+			serverId === undefined || wikiPath === undefined || parentPath === undefined || !Number.isSafeInteger(sortOrder) || (sortOrder as number) < 0 || (sortOrder as number) > 1000000 ||
 			!tags
 		) {
 			return errorResponse("記事メタデータの形式または文字数が不正です。", 400);
@@ -370,6 +403,13 @@ export const onRequestPut = withCmsApi(
 
 		if (tags.length > 10) {
 			return errorResponse("タグは1記事につき10個までです。", 400);
+		}
+		if (article.type === "guide" && (serverId === null || !/^[1-9]\d*$/.test(serverId))) return errorResponse("Guide記事には有効なserver_idが必要です。", 400);
+		if (article.type === "news" && articleDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(articleDate)) return errorResponse("Newsの日付はYYYY-MM-DDで指定してください。", 400);
+		if (article.type === "wiki") {
+			if (wikiPath === null || !/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*){0,7}$/.test(wikiPath)) return errorResponse("Wikiの記事パスが不正です。", 400);
+			const expectedParent = wikiPath.includes("/") ? wikiPath.slice(0, wikiPath.lastIndexOf("/")) : null;
+			if (parentPath !== expectedParent) return errorResponse("Wikiの親パスが記事パスと一致しません。", 400);
 		}
 
 		const taxonomyError = await validateCmsArticleTaxonomy(
@@ -399,7 +439,9 @@ export const onRequestPut = withCmsApi(
 				tags_json = ?,
 				thumbnail_url = ?,
 				seo_title = ?,
-				seo_description = ?
+				seo_description = ?,
+				article_date = ?,
+				thumbnail_alt = ?, seo_og_image = ?
 			WHERE article_id = ?
 				AND version = ?
 				AND EXISTS (
@@ -407,6 +449,10 @@ export const onRequestPut = withCmsApi(
 					FROM cms_articles
 					WHERE cms_articles.id = cms_drafts.article_id
 						AND cms_articles.status IN ('draft', 'published')
+						AND cms_articles.server_id IS ?
+						AND cms_articles.wiki_path IS ?
+						AND cms_articles.parent_path IS ?
+						AND cms_articles.sort_order = ?
 				)
 				AND EXISTS (
 					SELECT 1
@@ -447,6 +493,9 @@ export const onRequestPut = withCmsApi(
 			thumbnailUrl,
 			seoTitle,
 			seoDescription,
+			articleDate,
+			thumbnailAlt,
+			seoOgImage,
 			articleId,
 			expectedVersion,
 			user.id,
@@ -455,10 +504,20 @@ export const onRequestPut = withCmsApi(
 			categoryId,
 			article.type,
 			JSON.stringify(tags),
+			serverId,
+			wikiPath,
+			parentPath,
+			sortOrder,
 		);
 
 		const results = await db.batch<D1ExecResult>([
 			update,
+			db.prepare(`
+				UPDATE cms_articles
+				SET server_id = ?, wiki_path = ?, parent_path = ?, sort_order = ?, updated_at = ?
+				WHERE id = ? AND status IN ('draft', 'published')
+					AND EXISTS (SELECT 1 FROM cms_drafts WHERE article_id = ? AND version = ?)
+			`).bind(serverId, wikiPath, parentPath, sortOrder, timestamp, articleId, articleId, expectedVersion + 1),
 			db.prepare(`
 				INSERT INTO cms_audit_logs (
 					id, actor_id, action, target_type, target_id, details_json
@@ -476,7 +535,7 @@ export const onRequestPut = withCmsApi(
 				SET updated_at = datetime('now')
 				WHERE id = ?
 					AND status IN ('draft', 'published')
-					AND EXISTS (
+				AND EXISTS (
 						SELECT 1
 						FROM cms_drafts
 						WHERE cms_drafts.article_id = cms_articles.id
@@ -494,7 +553,7 @@ export const onRequestPut = withCmsApi(
 
 		const changed = results[0]?.meta?.changes ?? 0;
 
-		if (changed !== 1) {
+		if (changed !== 1 || (results[1]?.meta?.changes ?? 0) !== 1) {
 			const latest = await db.prepare(`
 				SELECT
 					d.version,

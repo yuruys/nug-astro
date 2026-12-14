@@ -67,6 +67,7 @@ interface ServerRow {
 	id: number;
 	slug: string;
 	name: string;
+	enabled?: number;
 }
 
 const ARTICLE_ID_PATTERN =
@@ -198,9 +199,7 @@ export async function generateCmsPublicJsonFromDatabase(
 	}
 	let wikiPath: string | undefined;
 	if (article.type === "wiki") {
-		if (article.wiki_path === null) {
-			throw new CmsPublicDataError("Wikiのpath（wiki_path）が未設定です。");
-		}
+		if (article.wiki_path === null) throw new CmsPublicDataError("Wikiのpath（wiki_path）が未設定です。");
 		wikiPath = article.wiki_path;
 	}
 
@@ -284,6 +283,9 @@ export async function generateCmsPublicJsonFromDatabase(
 		`).bind(serverId).first<ServerRow>();
 		if (!serverRow) {
 			throw new CmsPublicDataError(`DB.serversにserver_id=${serverId}のサーバーが見つかりません。`);
+		}
+		if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(serverRow.slug)) {
+			throw new CmsPublicDataError(`DB.serversのslugが公開URLとして不正です: server_id=${serverId}`);
 		}
 		if (serverRow.id !== serverId) {
 			throw new CmsPublicDataError("DB.serversのIDがCMS_DBのserver_idと一致しません。");

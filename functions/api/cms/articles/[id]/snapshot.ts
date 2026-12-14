@@ -348,7 +348,12 @@ async function createSnapshot(
 		);
 	} catch (error) {
 		if (error instanceof CmsPublicDataError) {
-			return errorResponse("公開可能な記事データを確認できません。記事情報を確認してください。", 422);
+			console.error("CMS publication snapshot validation failed", {
+				articleId,
+				type: authorized.type,
+				reason: error.message,
+			});
+			return errorResponse(`公開可能な記事データを確認できません。${error.message}`, 422);
 		}
 		throw error;
 	}

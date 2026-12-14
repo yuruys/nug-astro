@@ -1,0 +1,134 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import { getCollection } from "astro:content";
+
+export const prerender = true;
+
+const articles = [...await getCollection("cmsWiki")].sort(
+	(a, b) =>
+		a.data.order - b.data.order ||
+		a.data.path.localeCompare(b.data.path)
+);
+
+const roots = articles.filter(({ data }) => data.parentPath === null);
+const knownPaths = new Set(articles.map(({ data }) => data.path));
+
+const missingParent = articles.find(
+	({ data }) =>
+		data.parentPath !== null &&
+		!knownPaths.has(data.parentPath)
+);
+
+if (missingParent) {
+	throw new Error(
+		`CMS Wiki parent page is missing for ${missingParent.data.path}: ${missingParent.data.parentPath}`
+	);
+}
+
+const childrenOf = (path: string) =>
+	articles.filter(({ data }) => data.parentPath === path);
+---
+
+<Layout
+	title="Wiki | ゆるぽーと"
+	description="ゆるぽーとのWiki記事一覧です。"
+>
+	<main class="wiki-index">
+		<p class="eyebrow">YURUPORT WIKI</p>
+		<h1>Wiki</h1>
+		<p>記事をカテゴリと階層から探せます。</p>
+
+		{
+			roots.length === 0 ? (
+				<p>公開中のWiki記事はありません。</p>
+			) : (
+				<ul class="tree">
+					{roots.map(({ data }) => (
+						<li>
+							<a href={`/wiki/${data.path}/`}>{data.title}</a>
+
+							{data.description && <p>{data.description}</p>}
+
+							{childrenOf(data.path).length > 0 && (
+								<ul>
+									{childrenOf(data.path).map(({ data: child }) => (
+										<li>
+											<a href={`/wiki/${child.path}/`}>
+												{child.title}
+											</a>
+											{child.description && <p>{child.description}</p>}
+										</li>
+									))}
+								</ul>
+							)}
+						</li>
+					))}
+				</ul>
+			)
+		}
+	</main>
+</Layout>
+
+<style>
+	.wiki-index {
+		width: min(1000px, calc(100% - 40px));
+		margin: 0 auto;
+		padding: 64px 0 88px;
+	}
+
+	.eyebrow {
+		font-size: 12px;
+		letter-spacing: 0.12em;
+		color: var(--color-text-secondary);
+		font-weight: 700;
+	}
+
+	.wiki-index h1 {
+		font-size: clamp(36px, 6vw, 52px);
+		margin: 8px 0;
+	}
+
+	.tree {
+		list-style: none;
+		padding: 0;
+		margin: 40px 0;
+		display: grid;
+		gap: 24px;
+	}
+
+	.tree > li {
+		padding: 20px 24px;
+		border: 1px solid var(--color-border);
+		border-radius: 12px;
+	}
+
+	.tree ul {
+		margin-top: 16px;
+		padding-left: 24px;
+	}
+
+	.tree li li {
+		margin: 10px 0;
+	}
+
+	.tree a {
+		font-weight: 700;
+		color: var(--color-accent);
+	}
+
+	.tree p {
+		margin: 6px 0;
+		color: var(--color-text-secondary);
+	}
+
+	@media (max-width: 600px) {
+		.wiki-index {
+			width: calc(100% - 32px);
+			padding: 44px 0 64px;
+		}
+
+		.tree > li {
+			padding: 16px;
+		}
+	}
+</style>

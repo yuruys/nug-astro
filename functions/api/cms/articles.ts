@@ -26,6 +26,10 @@ interface ArticleListRow {
 	updated_at: string;
 	published_at: string | null;
 	published_commit_sha: string | null;
+	server_id?: string | null;
+	wiki_path?: string | null;
+	parent_path?: string | null;
+	sort_order?: number;
 	title: string;
 	description: string;
 	category_id: string | null;
@@ -132,6 +136,10 @@ export const onRequestGet = withCmsApi({}, async ({ request, env }, user) => {
 			a.updated_at,
 			a.published_at,
 			a.published_commit_sha,
+			a.server_id,
+			a.wiki_path,
+			a.parent_path,
+			a.sort_order,
 			COALESCE(d.title, '') AS title,
 			COALESCE(d.description, '') AS description,
 			d.category_id,
@@ -163,6 +171,10 @@ export const onRequestGet = withCmsApi({}, async ({ request, env }, user) => {
 		thumbnail_url: row.thumbnail_url,
 		seo_title: row.seo_title,
 		seo_description: row.seo_description,
+		server_id: row.server_id,
+		wiki_path: row.wiki_path,
+		parent_path: row.parent_path,
+		sort_order: row.sort_order,
 	}));
 
 	return successResponse({
@@ -191,8 +203,15 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 		"tags",
 		"content_json",
 		"thumbnail_url",
+		"thumbnail_alt",
 		"seo_title",
 		"seo_description",
+		"seo_og_image",
+		"server_id",
+		"article_date",
+		"wiki_path",
+		"parent_path",
+		"sort_order",
 	]);
 	if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
 		return errorResponse("許可されていない項目が含まれています。", 400);
@@ -214,8 +233,15 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 	const tags = body.tags === undefined ? [] : parseTags(body.tags);
 	const content = parseBlockNoteContent(body.content_json === undefined ? [] : body.content_json);
 	const thumbnailUrl = body.thumbnail_url ?? null;
+	const thumbnailAlt = body.thumbnail_alt ?? null;
 	const seoTitle = body.seo_title ?? null;
 	const seoDescription = body.seo_description ?? null;
+	const seoOgImage = body.seo_og_image ?? null;
+	const serverId = body.server_id ?? null;
+	const articleDate = body.article_date ?? null;
+	const wikiPath = body.wiki_path ?? null;
+	const parentPath = body.parent_path ?? null;
+	const sortOrder = body.sort_order ?? 0;
 
 	if (typeof title !== "string" || title.length > 300) {
 		return errorResponse("タイトルは300文字以内で指定してください。", 400);
@@ -239,6 +265,20 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 	if (!isValidThumbnailUrl(thumbnailUrl)) {
 		return errorResponse("サムネイルURLが不正です。", 400);
 	}
+	if (thumbnailAlt !== null && (typeof thumbnailAlt !== "string" || thumbnailAlt.length > 1000)) return errorResponse("サムネイル代替テキストが不正です。", 400);
+	if (seoOgImage !== null && !isValidThumbnailUrl(seoOgImage)) return errorResponse("OG image URLが不正です。", 400);
+	if (body.type === "guide" && (typeof serverId !== "string" || !/^[1-9]\d*$/.test(serverId))) {
+		return errorResponse("Guide記事には公開対象のserver_idが必要です。", 400);
+	}
+	if (body.type !== "guide" && serverId !== null) return errorResponse("server_idはGuide記事のみ指定できます。", 400);
+	if (body.type === "news" && articleDate !== null && (typeof articleDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(articleDate) || Number.isNaN(Date.parse(`${articleDate}T00:00:00Z`)))) return errorResponse("Newsの日付はYYYY-MM-DDで指定してください。", 400);
+	if (body.type !== "news" && articleDate !== null) return errorResponse("article_dateはNews記事のみ指定できます。", 400);
+	if (body.type === "wiki") {
+		if (typeof wikiPath !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*){0,7}$/.test(wikiPath)) return errorResponse("Wikiの記事パスを指定してください。", 400);
+		const expectedParent = wikiPath.includes("/") ? wikiPath.slice(0, wikiPath.lastIndexOf("/")) : null;
+		if ((parentPath ?? null) !== expectedParent) return errorResponse("Wikiの親パスが記事パスと一致しません。", 400);
+		if (!Number.isSafeInteger(sortOrder) || (sortOrder as number) < 0 || (sortOrder as number) > 1000000) return errorResponse("Wikiの並び順が不正です。", 400);
+	} else if (wikiPath !== null || parentPath !== null || sortOrder !== 0) return errorResponse("Wiki専用の項目が他の記事種別に含まれています。", 400);
 	if (seoTitle !== null && (typeof seoTitle !== "string" || seoTitle.length > 300)) {
 		return errorResponse("SEOタイトルは300文字以内で指定してください。", 400);
 	}
@@ -260,9 +300,12 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 	try {
 		const results = await db.batch([
 			db.prepare(`
-				INSERT INTO cms_articles (id, type, slug, status, author_id)
-				SELECT ?, ?, ?, 'draft', ?
+				INSERT INTO cms_articles (id, type, slug, status, author_id, server_id, wiki_path, parent_path, sort_order)
+				SELECT ?, ?, ?, 'draft', ?, ?, ?, ?, ?
 				WHERE (
+					? IS NULL OR EXISTS (SELECT 1 FROM servers WHERE id = CAST(? AS INTEGER))
+				)
+				AND (
 					? IS NULL
 					OR EXISTS (
 						SELECT 1
@@ -282,23 +325,33 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 								AND tag.deleted_at IS NULL
 						)
 					)
+					AND (
+						? IS NULL OR EXISTS (SELECT 1 FROM servers WHERE id = CAST(? AS INTEGER))
+					)
 			`).bind(
 				articleId,
 				body.type,
 				body.slug,
 				user.id,
+				serverId,
+				serverId,
 				categoryId,
 				categoryId,
 				body.type,
 				JSON.stringify(tags),
+				serverId,
+				serverId,
+				parentPath,
+				sortOrder,
 			),
 			db.prepare(`
 				INSERT INTO cms_drafts (
 					article_id, content_json, version, updated_by,
 					title, description, category_id, tags_json,
-					thumbnail_url, seo_title, seo_description
+					thumbnail_url, seo_title, seo_description, article_date,
+					thumbnail_alt, seo_og_image
 				)
-				SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?
+				SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 				WHERE EXISTS (
 					SELECT 1 FROM cms_articles WHERE id = ?
 				)
@@ -313,6 +366,9 @@ export const onRequestPost = withCmsApi({}, async ({ request, env }, user) => {
 				thumbnailUrl,
 				seoTitle,
 				seoDescription,
+				articleDate,
+				thumbnailAlt,
+				seoOgImage,
 				articleId,
 			),
 			db.prepare(`

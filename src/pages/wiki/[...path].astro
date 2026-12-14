@@ -1,0 +1,49 @@
+---
+import { getCollection } from "astro:content";
+import Layout from "../../layouts/Layout.astro";
+import CmsArticleBody from "../../components/cms/CmsArticleBody.astro";
+import type { CmsWiki } from "../../lib/cms-content";
+
+export const prerender = true;
+export async function getStaticPaths() {
+	const articles = await getCollection("cmsWiki");
+	const knownPaths = new Set(articles.map((entry) => entry.data.path));
+	return articles.map((article) => {
+		const { path, url } = article.data;
+		const expectedUrl = `/wiki/${path}/`;
+		const legacyCmsUrl = `/wiki/cms/${path}/`;
+		if (article.id !== path || (url !== expectedUrl && url !== legacyCmsUrl)) {
+			throw new Error(`CMS Wiki JSON path does not match its public URL: ${article.id}`);
+		}
+		if (article.data.parentPath !== null && !knownPaths.has(article.data.parentPath)) {
+			throw new Error(`CMS Wiki parent page is missing for ${article.id}: ${article.data.parentPath}`);
+		}
+		return { params: { path }, props: { article: article.data, allArticles: articles.map((entry) => entry.data) } };
+	});
+}
+
+const { article, allArticles } = Astro.props as { article: CmsWiki; allArticles: CmsWiki[] };
+const sorted = [...allArticles].sort((a, b) => a.order - b.order || a.path.localeCompare(b.path));
+const index = sorted.findIndex((entry) => entry.path === article.path);
+const previous = sorted[index - 1];
+const next = sorted[index + 1];
+const ancestors = article.path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+const children = sorted.filter((entry) => entry.parentPath === article.path);
+---
+
+<Layout title={`${article.seo.title || article.title} | Wiki | ゆるぽーと`} description={article.seo.description || article.description}>
+	<main class="wiki-page">
+		<nav class="breadcrumbs" aria-label="パンくず"><a href="/wiki/">Wiki</a>{ancestors.map((path) => { const item = allArticles.find((entry) => entry.path === path); return <><span aria-hidden="true">/</span>{path === article.path ? <span aria-current="page">{item?.title ?? path}</span> : <a href={`/wiki/${path}/`}>{item?.title ?? path}</a>}</> })}</nav>
+		<div class="wiki-layout">
+			<aside class="wiki-sidebar"><h2><a href="/wiki/">Wiki記事</a></h2><ul>{sorted.filter((entry) => entry.parentPath === null).map((entry) => <li><a class:list={{ active: entry.path === article.path }} href={`/wiki/${entry.path}/`}>{entry.title}</a><ul>{sorted.filter((child) => child.parentPath === entry.path).map((child) => <li><a class:list={{ active: child.path === article.path }} href={`/wiki/${child.path}/`}>{child.title}</a></li>)}</ul></li>)}</ul></aside>
+			<article class="wiki-article"><header><p>Wiki</p><h1>{article.title}</h1>{article.description && <p>{article.description}</p>}</header><CmsArticleBody body={article.body} />
+				{children.length > 0 && <section class="wiki-children"><h2>このページの子ページ</h2><ul>{children.map((child) => <li><a href={`/wiki/${child.path}/`}>{child.title}</a>{child.description && <p>{child.description}</p>}</li>)}</ul></section>}
+				<nav class="wiki-neighbors" aria-label="前後の記事">{previous ? <a href={`/wiki/${previous.path}/`}><small>前の記事</small><strong>← {previous.title}</strong></a> : <span />}{next && <a href={`/wiki/${next.path}/`}><small>次の記事</small><strong>{next.title} →</strong></a>}</nav>
+			</article>
+		</div>
+	</main>
+</Layout>
+
+<style>
+	.wiki-page{width:min(1180px,calc(100% - 40px));margin:0 auto;padding:40px 0 80px}.breadcrumbs{display:flex;flex-wrap:wrap;gap:8px;color:var(--color-text-secondary);font-size:13px;margin-bottom:28px}.breadcrumbs a,.wiki-sidebar a{color:var(--color-accent)}.wiki-layout{display:grid;grid-template-columns:250px minmax(0,1fr);gap:48px}.wiki-sidebar{align-self:start;position:sticky;top:24px;border:1px solid var(--color-border);border-radius:12px;padding:20px;max-height:75vh;overflow:auto}.wiki-sidebar h2{font-size:16px;margin-bottom:14px}.wiki-sidebar ul{list-style:none;padding-left:12px}.wiki-sidebar>ul{padding:0}.wiki-sidebar li{margin:8px 0}.wiki-sidebar a{text-decoration:none}.wiki-sidebar a.active{font-weight:800;color:var(--color-text)}.wiki-article{min-width:0}.wiki-article header{border-bottom:1px solid var(--color-border);padding-bottom:24px;margin-bottom:28px}.wiki-article header>p:first-child{color:var(--color-text-secondary);font-size:13px}.wiki-article h1{font-size:clamp(30px,5vw,44px);margin:8px 0}.wiki-children{margin-top:40px}.wiki-children li{margin:12px 0}.wiki-neighbors{display:flex;justify-content:space-between;gap:16px;margin-top:48px;padding-top:20px;border-top:1px solid var(--color-border)}.wiki-neighbors a{display:grid;gap:6px;color:var(--color-accent);text-decoration:none}.wiki-neighbors a:last-child{text-align:right}.wiki-neighbors small{color:var(--color-text-secondary)}@media(max-width:760px){.wiki-page{width:calc(100% - 32px);padding-top:28px}.wiki-layout{grid-template-columns:1fr;gap:24px}.wiki-sidebar{position:static;max-height:280px}.wiki-neighbors{font-size:14px}}
+</style>
