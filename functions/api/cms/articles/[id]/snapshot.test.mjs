@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { onRequestGet, onRequestPost } from "./snapshot.ts";
+import { onRequestPut as onRequestSave } from "../[id].ts";
+import { onRequestPost as onRequestLock } from "../[id]/lock.ts";
 
 const ARTICLE_ID = "6d18521a-ecb7-4a14-9df5-8d256f4c8649";
 const USER_ID = "7d18521a-ecb7-4a14-9df5-8d256f4c8649";
@@ -34,6 +36,11 @@ class SqliteStatement {
 			success: true,
 			results: this.database.sqlite.prepare(this.sql).all(...this.bindings),
 		};
+	}
+
+	async run() {
+		const result = this.database.sqlite.prepare(this.sql).run(...this.bindings);
+		return { meta: { changes: Number(result.changes) } };
 	}
 }
 
@@ -126,6 +133,7 @@ async function createEnvironment({
 	category = false,
 	tag = false,
 	publishedRevision = null,
+	articleDate = "2026-01-01",
 } = {}) {
 	const cmsDb = new SqliteD1();
 	const authDb = new SqliteD1();
@@ -160,7 +168,7 @@ async function createEnvironment({
 		);
 		CREATE TABLE cms_edit_locks (
 			article_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
-			token_hash TEXT NOT NULL, expires_at TEXT NOT NULL
+			token_hash TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT NOT NULL
 		);
 		CREATE TABLE cms_revisions (
 			article_id TEXT NOT NULL, revision_number INTEGER NOT NULL
@@ -209,15 +217,17 @@ async function createEnvironment({
 			article_id, content_json, version, updated_by, created_at, updated_at,
 			title, description, category_id, tags_json, article_date
 		) VALUES (?, '[{"type":"paragraph","content":[]}]', 1, ?, '2026-01-01',
-			'2026-01-01', 'Setup', 'Description', ?, ?, '2026-01-01')
+			'2026-01-01', 'Setup', 'Description', ?, ?, ?)
 	`).run(
 		ARTICLE_ID,
 		USER_ID,
 		category ? categoryId : null,
 		JSON.stringify(tag ? [tagId] : []),
+		articleDate,
 	);
 	cmsDb.sqlite.prepare(`
-		INSERT INTO cms_edit_locks VALUES (?, ?, ?, '2999-01-01 00:00:00')
+		INSERT INTO cms_edit_locks (article_id, user_id, token_hash, expires_at)
+		VALUES (?, ?, ?, '2999-01-01 00:00:00')
 	`).run(ARTICLE_ID, USER_ID, await hashLockToken(LOCK_TOKEN));
 	if (category) {
 		cmsDb.sqlite.prepare(`
@@ -267,6 +277,49 @@ function requestContext(env, {
 
 async function post(env, options) {
 	return onRequestPost(requestContext(env, options));
+}
+
+function articleSaveContext(env, {
+	version = 1,
+	lockToken = LOCK_TOKEN,
+	articleDate,
+} = {}) {
+	return {
+		request: new Request(`https://example.test/api/cms/articles/${ARTICLE_ID}`, {
+			method: "PUT",
+			headers: {
+				Cookie: `nug_session=${SESSION_ID}`,
+				Origin: "https://example.test",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				version,
+				lock_token: lockToken,
+				content_json: [{ type: "paragraph", content: [] }],
+				article_date: articleDate,
+			}),
+		}),
+		env,
+		params: { id: ARTICLE_ID },
+	};
+}
+
+function lockAcquireContext(env) {
+	return {
+		request: new Request(`https://example.test/api/cms/articles/${ARTICLE_ID}/lock`, {
+			method: "POST",
+			headers: {
+				Cookie: `nug_session=${SESSION_ID}`,
+				Origin: "https://example.test",
+			},
+		}),
+		env,
+		params: { id: ARTICLE_ID },
+	};
+}
+
+async function saveArticle(env, options) {
+	return onRequestSave(articleSaveContext(env, options));
 }
 
 function statusRequestContext(env, {
@@ -321,7 +374,8 @@ async function addArticle(environment, {
 			'2026-01-01', 'Other page', 'Description', NULL, '[]', '2026-01-01')
 	`).run(id, version, userId);
 	cmsDb.sqlite.prepare(`
-		INSERT INTO cms_edit_locks VALUES (?, ?, ?, '2999-01-01 00:00:00')
+		INSERT INTO cms_edit_locks (article_id, user_id, token_hash, expires_at)
+		VALUES (?, ?, ?, '2999-01-01 00:00:00')
 	`).run(id, userId, await hashLockToken(lockToken));
 	return { id, userId, sessionId, lockToken };
 }
@@ -742,6 +796,100 @@ test("requires an idempotency key and valid edit lock for a new snapshot", async
 			body: { expected_version: 1, lock_token: "invalid" },
 		})).status, 400);
 		assert.equal(cmsDb.sqlite.prepare("SELECT COUNT(*) AS count FROM cms_operations").get().count, 0);
+	} finally {
+		cmsDb.close();
+		env.DB.close();
+	}
+});
+
+test("rejects publishing a News article without an article date", async () => {
+	const { env, cmsDb } = await createEnvironment({
+		type: "news",
+		articleDate: null,
+	});
+	try {
+		const response = await post(env);
+		assert.equal(response.status, 422);
+		assert.match((await readJson(response)).error.message, /article_date/);
+		assert.equal(
+			cmsDb.sqlite.prepare("SELECT COUNT(*) AS count FROM cms_operations").get().count,
+			0,
+		);
+	} finally {
+		cmsDb.close();
+		env.DB.close();
+	}
+});
+
+test("reacquiring an expired lock lets News date save and publication continue", async () => {
+	const { env, cmsDb } = await createEnvironment({
+		type: "news",
+		articleDate: null,
+	});
+	try {
+		cmsDb.sqlite.prepare(`
+			UPDATE cms_edit_locks SET expires_at = '2000-01-01 00:00:00'
+			WHERE article_id = ?
+		`).run(ARTICLE_ID);
+
+		const rejectedSave = await saveArticle(env, {
+			articleDate: "2026-12-14",
+		});
+		assert.equal(rejectedSave.status, 409);
+		assert.equal((await readJson(rejectedSave)).error.code, "lock_conflict");
+
+		const lockResponse = await onRequestLock(lockAcquireContext(env));
+		const lockBody = await readJson(lockResponse);
+		assert.equal(lockResponse.status, 200, JSON.stringify(lockBody));
+		const lockToken = lockBody.data.lock_token;
+
+		const saved = await saveArticle(env, {
+			lockToken,
+			articleDate: "2026-12-14",
+		});
+		const savedBody = await readJson(saved);
+		assert.equal(saved.status, 200, JSON.stringify(savedBody));
+		assert.equal(
+			cmsDb.sqlite.prepare(
+				"SELECT article_date FROM cms_drafts WHERE article_id = ?",
+			).get(ARTICLE_ID).article_date,
+			"2026-12-14",
+		);
+
+		const publication = await post(env, {
+			key: "news-date-saved-0001",
+			body: { expected_version: 2, lock_token: lockToken },
+		});
+		assert.equal(publication.status, 201);
+		assert.equal(
+			(await readJson(publication)).data.operation.expected_version,
+			2,
+		);
+	} finally {
+		cmsDb.close();
+		env.DB.close();
+	}
+});
+
+test("returns distinct conflict codes for News lock and version conflicts", async () => {
+	const { env, cmsDb } = await createEnvironment({ type: "news" });
+	try {
+		const versionConflict = await saveArticle(env, {
+			version: 2,
+			articleDate: "2026-12-14",
+		});
+		assert.equal(versionConflict.status, 409);
+		assert.equal((await readJson(versionConflict)).error.code, "version_conflict");
+
+		cmsDb.sqlite.prepare(`
+			UPDATE cms_edit_locks SET user_id = ?
+			WHERE article_id = ?
+		`).run(SECOND_USER_ID, ARTICLE_ID);
+		const lockConflict = await saveArticle(env, {
+			articleDate: "2026-12-14",
+		});
+		assert.equal(lockConflict.status, 409);
+		assert.equal((await readJson(lockConflict)).error.code, "lock_conflict");
 	} finally {
 		cmsDb.close();
 		env.DB.close();

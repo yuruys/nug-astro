@@ -11,7 +11,7 @@ import type { CmsArticleType, CmsArticleStatus } from "../_articles";
 import { withCmsApi } from "../_handler";
 import { validateCmsArticleTaxonomy } from "../_taxonomy";
 import { getCmsDatabase } from "../../../../src/lib/cms/db";
-import { errorResponse, successResponse } from "../_response";
+import { errorResponse, jsonResponse, successResponse } from "../_response";
 
 interface ArticleRow {
 	id: string;
@@ -57,6 +57,18 @@ interface D1ExecResult {
 	meta?: {
 		changes?: number;
 	};
+}
+
+type ArticleConflictCode = "lock_conflict" | "version_conflict" | "state_conflict";
+
+function articleConflictResponse(
+	message: string,
+	code: ArticleConflictCode,
+): Response {
+	return jsonResponse({
+		success: false,
+		error: { message, code },
+	}, 409);
 }
 
 /**
@@ -350,22 +362,22 @@ export const onRequestPut = withCmsApi(
 			`).bind(articleId).first<LockRow>();
 
 			if (activeLock && activeLock.user_id !== user.id) {
-				return errorResponse(
+				return articleConflictResponse(
 					"この記事は他のユーザーが編集中です。保存できません。",
-					409,
+					"lock_conflict",
 				);
 			}
 
-			return errorResponse(
+			return articleConflictResponse(
 				"編集ロックが無効です。ロックを再取得してから保存してください。",
-				409,
+				"lock_conflict",
 			);
 		}
 
 		if (current.version !== expectedVersion) {
-			return errorResponse(
+			return articleConflictResponse(
 				"記事が他のユーザーによって更新されています。再読み込みしてください。",
-				409,
+				"version_conflict",
 			);
 		}
 
@@ -498,16 +510,16 @@ export const onRequestPut = withCmsApi(
 			seoOgImage,
 			articleId,
 			expectedVersion,
+			serverId,
+			wikiPath,
+			parentPath,
+			sortOrder,
 			user.id,
 			lockTokenHash,
 			categoryId,
 			categoryId,
 			article.type,
 			JSON.stringify(tags),
-			serverId,
-			wikiPath,
-			parentPath,
-			sortOrder,
 		);
 
 		const results = await db.batch<D1ExecResult>([
@@ -564,15 +576,24 @@ export const onRequestPut = withCmsApi(
 						WHERE l.article_id = a.id
 							AND datetime(l.expires_at) > datetime('now')
 						LIMIT 1
-					) AS lock_user_id
+					) AS lock_user_id,
+					EXISTS (
+						SELECT 1
+						FROM cms_edit_locks AS l
+						WHERE l.article_id = a.id
+							AND l.user_id = ?
+							AND l.token_hash = ?
+							AND datetime(l.expires_at) > datetime('now')
+					) AS lock_valid
 				FROM cms_articles AS a
 				LEFT JOIN cms_drafts AS d ON d.article_id = a.id
 				WHERE a.id = ?
 				LIMIT 1
-			`).bind(articleId).first<{
+			`).bind(user.id, lockTokenHash, articleId).first<{
 				version: number | null;
 				status: CmsArticleStatus;
 				lock_user_id: string | null;
+				lock_valid: number;
 			}>();
 
 			if (!latest) {
@@ -580,29 +601,39 @@ export const onRequestPut = withCmsApi(
 			}
 
 			if (latest.lock_user_id && latest.lock_user_id !== user.id) {
-				return errorResponse(
+				return articleConflictResponse(
 					"この記事は他のユーザーが編集中です。保存できません。",
-					409,
+					"lock_conflict",
 				);
 			}
 
 			if (latest.status === "trash") {
-				return errorResponse("ゴミ箱内の記事は更新できません。", 409);
+				return articleConflictResponse(
+					"ゴミ箱内の記事は更新できません。",
+					"state_conflict",
+				);
 			}
 
 			if (
 				latest.version !== null &&
 				latest.version !== expectedVersion
 			) {
-				return errorResponse(
+				return articleConflictResponse(
 					"記事が他のユーザーによって更新されています。再読み込みしてください。",
-					409,
+					"version_conflict",
 				);
 			}
 
-			return errorResponse(
+			if (latest.lock_valid !== 1) {
+				return articleConflictResponse(
+					"編集ロックが無効です。ロックを再取得してから保存してください。",
+					"lock_conflict",
+				);
+			}
+
+			return articleConflictResponse(
 				"記事の状態または編集ロックが更新されています。再確認してください。",
-				409,
+				"state_conflict",
 			);
 		}
 

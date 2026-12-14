@@ -9,13 +9,20 @@ import "@mantine/core/styles.css";
 import "@blocknote/mantine/style.css";
 import "../../styles/cms-admin.css";
 import CmsLayout from "./CmsLayout";
+import {
+	canPublishCmsDraft,
+	canSaveCmsDraft,
+	getCmsSaveErrorState,
+	getStableDraftSaveState,
+} from "../../lib/cms/editor-state";
+import type { CmsSaveState } from "../../lib/cms/editor-state";
 
 const cmsSchema = BlockNoteSchema.create();
 type CmsBlock = PartialBlock;
 type ArticleType = "guide" | "news" | "wiki";
 type ArticleStatus = "draft" | "published" | "trash";
 type ViewMode = "dashboard" | "list" | "new" | "edit";
-type SaveState = "new" | "loading" | "saved" | "dirty" | "saving" | "failed" | "conflict" | "locked";
+type SaveState = CmsSaveState;
 type CmsRole = "user" | "editor" | "admin";
 
 interface CmsCategoryOption {
@@ -68,8 +75,10 @@ interface Draft {
 	category_id: string | null;
 	tags: string[];
 	thumbnail_url: string | null;
+	thumbnail_alt?: string | null;
 	seo_title: string | null;
 	seo_description: string | null;
+	seo_og_image?: string | null;
 	article_date?: string | null;
 }
 
@@ -182,7 +191,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 class ApiError extends Error {
-	constructor(readonly status: number, message: string) {
+	constructor(
+		readonly status: number,
+		message: string,
+		readonly code?: string,
+	) {
 		super(message);
 	}
 }
@@ -227,8 +240,11 @@ async function requestApi<T>(
 		const message = error && typeof error.message === "string"
 			? error.message
 			: response.statusText || "リクエストに失敗しました。";
+		const code = error && typeof error.code === "string"
+			? error.code
+			: undefined;
 		onResponse?.({ status: response.status, success: false, error: message });
-		throw new ApiError(response.status, message);
+		throw new ApiError(response.status, message, code);
 	}
 
 	if (!isRecord(payload.data)) {
@@ -600,8 +616,10 @@ export default function CmsAdmin({
 	};
 
 	const refreshDirtyState = () => {
-		const hasChanges = baselineRef.current !== "" &&
-			snapshot(formRef.current, contentRef.current) !== baselineRef.current;
+		const hasChanges = getStableDraftSaveState(
+			baselineRef.current,
+			snapshot(formRef.current, contentRef.current),
+		) === "dirty";
 
 		setDirty(hasChanges);
 
@@ -763,6 +781,12 @@ export default function CmsAdmin({
 				effectState.token = token;
 				lockTokenRef.current = token;
 				setLockReady(true);
+				const hasChanges = getStableDraftSaveState(
+					baselineRef.current,
+					snapshot(formRef.current, contentRef.current),
+				) === "dirty";
+				setDirty(hasChanges);
+				changeSaveState(hasChanges ? "dirty" : "saved");
 
 				const heartbeat = async () => {
 					if (
@@ -1422,19 +1446,13 @@ export default function CmsAdmin({
 
 			setSaveError(message);
 
-			if (error instanceof ApiError && error.status === 409 && currentId) {
-				const rawMessage = error.message;
-
-				if (
-					rawMessage.includes("編集ロック") ||
-					rawMessage.includes("他のユーザーが編集中")
-				) {
+			if (error instanceof ApiError && currentId) {
+				const nextState = getCmsSaveErrorState(error.status, error.code);
+				if (nextState === "locked") {
 					lockTokenRef.current = null;
 					setLockReady(false);
-					changeSaveState("locked");
-				} else {
-					changeSaveState("conflict");
 				}
+				changeSaveState(nextState);
 			} else {
 				changeSaveState("failed");
 			}
@@ -1705,26 +1723,25 @@ export default function CmsAdmin({
 		snapshot(formRef.current, contentRef.current) !== baselineRef.current;
 	const publicationInProgress = publication !== null &&
 		!isTerminalPublicationStatus(publication.status);
-	const canSave =
-		editorReady &&
-		!saving &&
-		!publishing &&
-		!publicationInProgress &&
-		!taxonomyLoading &&
-		!taxonomyError &&
-		saveState !== "conflict" &&
-		saveState !== "locked" &&
-		saveState !== "loading" &&
-		(!activeArticleId || lockReady);
 	const publicationAlreadySucceeded = publication?.status === "succeeded" &&
 		publication.expected_version === version &&
 		!hasUnsavedChanges;
-	const canPublish =
-		canSave &&
-		!publishing &&
-		!publicationLoading &&
-		!publicationInProgress &&
-		!publicationAlreadySucceeded;
+	const canSave = canSaveCmsDraft({
+		editorReady,
+		saving,
+		publishing,
+		publicationInProgress,
+		taxonomyLoading,
+		taxonomyError: Boolean(taxonomyError),
+		saveState,
+		hasArticle: Boolean(activeArticleId),
+		lockReady,
+	});
+	const canPublish = canPublishCmsDraft(
+		canSave,
+		publicationLoading,
+		publicationAlreadySucceeded,
+	);
 	const publishButtonLabel = publishing
 		? "公開要求中…"
 		: currentType === "wiki"

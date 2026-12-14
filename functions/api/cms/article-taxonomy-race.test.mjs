@@ -121,7 +121,11 @@ async function createDatabase(kind) {
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now')),
 			published_at TEXT,
-			published_commit_sha TEXT
+			published_commit_sha TEXT,
+			server_id TEXT,
+			wiki_path TEXT,
+			parent_path TEXT,
+			sort_order INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE cms_drafts (
 			article_id TEXT PRIMARY KEY,
@@ -136,7 +140,10 @@ async function createDatabase(kind) {
 			tags_json TEXT NOT NULL,
 			thumbnail_url TEXT,
 			seo_title TEXT,
-			seo_description TEXT
+			seo_description TEXT,
+			article_date TEXT,
+			thumbnail_alt TEXT,
+			seo_og_image TEXT
 		);
 		CREATE TABLE cms_edit_locks (
 			article_id TEXT PRIMARY KEY,
@@ -178,11 +185,18 @@ async function createDatabase(kind) {
 		);
 		INSERT INTO users VALUES ('${USER_ID}', 'Admin', 'admin');
 		INSERT INTO sessions VALUES ('${SESSION_ID}', '${USER_ID}', '2999-01-01 00:00:00');
-		INSERT INTO cms_articles VALUES (
+		INSERT INTO cms_articles (
+			id, type, slug, status, author_id, created_at, updated_at,
+			published_at, published_commit_sha
+		) VALUES (
 			'${ARTICLE_ID}', 'wiki', 'setup', 'draft', '${USER_ID}',
 			'2026-01-01', '2026-01-01', NULL, NULL
 		);
-		INSERT INTO cms_drafts VALUES (
+		INSERT INTO cms_drafts (
+			article_id, content_json, version, updated_by, created_at, updated_at,
+			title, description, category_id, tags_json, thumbnail_url,
+			seo_title, seo_description
+		) VALUES (
 			'${ARTICLE_ID}', '[{"type":"paragraph"}]', 1, '${USER_ID}',
 			'2026-01-01', '2026-01-01', 'Setup', 'Description',
 			NULL, '[]', NULL, NULL, NULL
